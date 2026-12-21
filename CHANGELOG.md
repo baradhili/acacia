@@ -3,6 +3,116 @@
 All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [Unreleased] — 2026-12-21
+
+### Added — payroll: tax and super owed per payee, and the wage reports
+
+The payroll employee screens showed what each payee *would* have
+withheld and accrue — scale, TFN, super rate — but never what was
+still outstanding on their behalf, and the only record of wages paid
+was the pay-run list. The payee list (`/payroll-employees`) now
+carries a **Tax & super owed** column and a **Report** link, the payee
+view a panel with the same two figures beside this financial year's
+gross and net, and both lead to a per-payee **payroll report**
+(`/payroll-employees/{employee}/report`): the PAYG and super still to
+remit, the pay runs that make those figures up, and the payee's wage
+payments for a chosen financial year. A new **Wage Payments** report
+under Reports (`/reports/payroll`) puts every payee's financial-year
+wages — hours, gross, PAYG withheld, super, net — beside what is
+still owed on their behalf, and drills into each payee's report.
+Admin/accountant only, like the rest of payroll.
+
+What "owed" means per person needed deciding, because the ledger
+cannot say it: a processed run credits PAYG withholding (2210) and
+super payable (2220) per payslip, but remittances land on those
+accounts whole — a BAS settlement nets the entire unpaid PAYG
+balance, a bank-feed payroll liability payment clears whatever one
+bank line paid — and nothing records whose money it was. So the
+entity's owed figure is the liability account's closing balance (the
+balance-sheet basis), and a payee's share is an allocation: the
+settled amount is applied to the entity's processed payslips oldest
+pay day first, and what is left on a payee's payslips is theirs.
+Oldest first mirrors how remittances are made — each BAS or SG
+quarter clears the accruals of the period it covers — so an opening
+balance clears before any payslip, and the payees always add up to
+the account balance: the reports cannot disagree with the balance
+sheet. Credit beyond payroll's own accruals is reported as
+unattributed rather than handed to a payee, an over-remitted account
+as a refund due, and a liability account that no longer resolves
+leaves everything owed rather than clearing silently. The reports
+state the one thing the data cannot show: a payment earmarked for a
+single payee out of turn (a director's super paid before the staff's)
+is invisible and lands on the oldest accruals instead. Only processed
+runs count — a draft has posted nothing.
+
+## [Unreleased] — 2026-11-06
+
+### Added — restores from anywhere: `--path` and destination-disk fallback for the restore commands
+
+`backups:restore` and `backups:test-restore` could only restore
+archives the inventory had a row for — which is exactly what a
+disaster takes away: the inventory lives in the database being lost,
+and a zip fetched by hand (the rescue download, a usb stick) was
+never in it. Both commands now resolve sources through a new
+`ArchiveResolver`: `--path` restores any zip on this filesystem
+(validated against `open_basedir`, with a warning that no checksum
+has ever been verified for it), and `--disk/--file` falls back to
+searching the destination disks when the inventory has no row —
+trying the bare name and its `{BACKUP_NAME}/` prefix — registering
+what it finds (checksum recorded) so a fresh server can restore
+straight from `s3-backups`/`offsite` and the inventory it leaves
+behind describes what was trusted. Only destination disks are
+searched, so reconcile's missing-detection semantics are untouched.
+Ad-hoc archives have no integrity snapshot to compare row counts
+against, so a test-restore's verdict rests on the engine's integrity
+check alone and says so. All the live-restore guards stay: dry run
+without `--force`, confirmation, and the fresh pre-restore backup
+before anything destructive. The runbook's disaster-recovery section
+now walks the two real flows (env-configured remote disk, or any
+local copy via `--path`) instead of assuming an inventory that will
+not exist. A `--path` **directory** now lists the archives under it
+(itself and one level of subdirectories — spatie stores archives
+under the `{BACKUP_NAME}/` prefix), newest first, so pulling a
+backup across from another instance starts with
+`backups:restore --path=../erp/storage/app/backups/` and picks from
+the list; the runbook's new "Restoring from another instance"
+section covers the two things that must line up (the archive
+password, and the database engine — a sqlite dump cannot import
+into MySQL). Closes the "Restore is missing" todo. The Backups page
+now carries a **How to restore** card with the console procedure —
+test the archive first, dry-run, then restore with `--force`, the
+`--path`/`--disk` source notes and the post-restore steps — so the
+instructions live where the backups do.
+
+### Fixed — MySQL live restore crashed extracting the dump
+
+The union-type refactor of the restore source left the MySQL leg of
+`Restorer` reading the old `$archive` parameter (now `$source`) —
+the sqlite test suite never executes that leg, so it surfaced only
+on a MySQL host mid-restore. The crash fired before the safety dump
+or any import ran, so a failed attempt leaves the live database
+untouched and the pre-restore backup zip intact; re-running the
+command completes the restore.
+
+## [Unreleased] — 2026-10-21
+
+### Fixed — backup failure emails carry the error, not the stack dump
+
+Spatie's failure notifications paste the whole exception trace into
+the mail body, burying the one actionable line under dozens of stack
+frames. The backup- and cleanup-failure notifications are now Acacia
+subclasses (`app/Notifications/Backups`, swapped in through
+`config/backup.php` — spatie resolves each event's notification by
+class basename) that keep the mail to what failed, the error message
+and the destination facts, plus one line pointing at the application
+log for the full trace. Nothing is lost: a backup failure's trace
+was already `report()`ed there by spatie's own command, and a
+cleanup failure's trace — which nothing else recorded (CleanupJob
+logs the message only and CleanupCommand swallows the exception) —
+is now reported there by the notification itself. The
+unhealthy-backup mail is unchanged (it never carried a trace) and
+successes still send nothing.
+
 ## [Unreleased] — 2026-10-08
 
 ### Added — offsite backup destination configured from the Backups page (S3 or SFTP)

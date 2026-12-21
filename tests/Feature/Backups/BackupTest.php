@@ -6,16 +6,23 @@ use App\Models\BackupArchive;
 use App\Models\BackupOffsiteDisk;
 use App\Models\BackupSetting;
 use App\Models\User;
+use App\Notifications\Backups\BackupHasFailedNotification;
+use App\Notifications\Backups\CleanupHasFailedNotification;
 use App\Services\Backups\BackupRunner;
 use App\Services\Backups\DiskAccess;
 use App\Services\Backups\OffsiteDisk;
 use Carbon\Carbon;
+use Illuminate\Contracts\Debug\ExceptionHandler;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\File;
+use Illuminate\Support\Facades\Notification;
 use Illuminate\Support\Facades\Storage;
 use Spatie\Backup\Config\Config;
+use Spatie\Backup\Events\BackupHasFailed;
+use Spatie\Backup\Events\CleanupHasFailed;
+use Spatie\Backup\Notifications\Notifiable;
 use Spatie\Permission\Models\Role;
 use Tests\TestCase;
 
@@ -28,7 +35,9 @@ use Tests\TestCase;
  * redirected to temp directories so real storage is never touched.
  * Destination roots outside PHP's open_basedir paths (the DiskAccess
  * guards) are exercised through a faked restriction, so the suite
- * runs on hosts whose own ini is unrestricted.
+ * runs on hosts whose own ini is unrestricted. The failure mails are
+ * the Acacia notification classes — concise error + log pointer, no
+ * pasted stack trace — and their content and wiring are pinned here.
  */
 class BackupTest extends TestCase
 {
@@ -141,6 +150,19 @@ class BackupTest extends TestCase
             ->assertSee(__('backups.test_restore'))
             // A healthy destination renders no open_basedir warning.
             ->assertDontSeeText(__('backups.basedir_warning_title'));
+    }
+
+    public function test_backups_page_carries_the_restore_procedure(): void
+    {
+        // The restore procedure lives on the page so it is at hand the
+        // day it is needed — test first, dry run, then the real one.
+        $this->actingAs($this->admin())
+            ->get('/backups')
+            ->assertOk()
+            ->assertSee(__('backups.restore_how_heading'))
+            ->assertSee('php artisan backups:test-restore')
+            ->assertSee('php artisan backups:restore --file=&lt;zip&gt; --force', escape: false)
+            ->assertSee(__('backups.restore_how_runbook'));
     }
 
     /**
@@ -637,6 +659,64 @@ class BackupTest extends TestCase
             ->post('/backups/verify')
             ->assertRedirect(route('backups.index'))
             ->assertSessionHas('error', __('backups.verify_inaccessible', ['count' => 1]));
+    }
+
+    /**
+     * The failure mails are Acacia notification classes, not spatie's
+     * defaults: the mail body carries the error message and a pointer
+     * to the application log, never the pasted exception trace. The
+     * trace's first frame names this file, so its absence from the
+     * rendered mail is the no-stack-dump gate.
+     */
+    public function test_the_backup_failure_mail_carries_the_error_not_the_stack_trace(): void
+    {
+        $mail = (new BackupHasFailedNotification(
+            new BackupHasFailed(new \RuntimeException('the destination disk is full'), 'backups', 'acacia'),
+        ))->toMail();
+
+        $html = $mail->render()->toHtml();
+
+        $this->assertStringContainsString('the destination disk is full', $html);
+        $this->assertStringContainsString(__('backups.mail_trace_in_log'), $html);
+        $this->assertStringNotContainsString('BackupTest.php', $html);
+    }
+
+    public function test_the_cleanup_failure_mail_is_concise_and_the_trace_lands_in_the_log(): void
+    {
+        // Nothing else records a cleanup failure's trace — the
+        // notification report()s it the moment the mail drops it.
+        $this->spy(ExceptionHandler::class)
+            ->shouldReceive('report')
+            ->once()
+            ->withArgs(fn (\RuntimeException $e) => $e->getMessage() === 'cannot delete the oldest archive');
+
+        $mail = (new CleanupHasFailedNotification(
+            new CleanupHasFailed(new \RuntimeException('cannot delete the oldest archive'), 'backups', 'acacia'),
+        ))->toMail();
+
+        $html = $mail->render()->toHtml();
+
+        $this->assertStringContainsString('cannot delete the oldest archive', $html);
+        $this->assertStringNotContainsString('BackupTest.php', $html);
+    }
+
+    /**
+     * Resolving through the real config map is the point: spatie's
+     * EventHandler picks each event's notification by class basename
+     * over config('backup'), so this pins that the Acacia subclass —
+     * not the vendor original — is what a real failure sends.
+     */
+    public function test_backup_failures_notify_through_the_concise_mail_notification(): void
+    {
+        Notification::fake();
+
+        event(new BackupHasFailed(new \RuntimeException('boom'), 'backups', 'acacia'));
+
+        Notification::assertSentTo(
+            new Notifiable,
+            BackupHasFailedNotification::class,
+            fn ($notification, $channels) => $channels === ['mail'],
+        );
     }
 }
 

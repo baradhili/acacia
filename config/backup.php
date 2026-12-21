@@ -1,9 +1,9 @@
 <?php
 
+use App\Notifications\Backups\BackupHasFailedNotification;
+use App\Notifications\Backups\CleanupHasFailedNotification;
 use Spatie\Backup\Notifications\Notifiable;
-use Spatie\Backup\Notifications\Notifications\BackupHasFailedNotification;
 use Spatie\Backup\Notifications\Notifications\BackupWasSuccessfulNotification;
-use Spatie\Backup\Notifications\Notifications\CleanupHasFailedNotification;
 use Spatie\Backup\Notifications\Notifications\CleanupWasSuccessfulNotification;
 use Spatie\Backup\Notifications\Notifications\HealthyBackupWasFoundNotification;
 use Spatie\Backup\Notifications\Notifications\UnhealthyBackupWasFoundNotification;
@@ -109,7 +109,11 @@ return [
             // Failures notify by mail (log mailers in dev just write
             // the log); successes send nothing — a mail per good
             // daily backup is noise that trains people to ignore the
-            // channel. Run activity itself goes to log_channel.
+            // channel. The two failure notifications are Acacia
+            // subclasses (app/Notifications/Backups): the mail
+            // carries the error and a pointer to the application
+            // log, not spatie's full stack dump. Run activity itself
+            // goes to log_channel.
             BackupHasFailedNotification::class => ['mail'],
             UnhealthyBackupWasFoundNotification::class => ['mail'],
             CleanupHasFailedNotification::class => ['mail'],

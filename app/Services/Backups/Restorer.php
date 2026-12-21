@@ -24,13 +24,14 @@ use Throwable;
 class Restorer
 {
     /**
+     * @param  BackupArchive|string  $source  an inventoried archive, or a local zip path (`--path` restores)
      * @return array{safety_copy: string, tables: int, driver: string}
      */
-    public function restore(BackupArchive $archive, ?string $targetPath = null): array
+    public function restore(BackupArchive|string $source, ?string $targetPath = null): array
     {
         return match (DB::connection()->getDriverName()) {
-            'sqlite' => $this->restoreSqlite($archive, $targetPath),
-            'mysql' => $this->restoreMysql($archive),
+            'sqlite' => $this->restoreSqlite($source, $targetPath),
+            'mysql' => $this->restoreMysql($source),
             $driver => throw new RuntimeException("Restores are not supported for the {$driver} driver."),
         };
     }
@@ -42,7 +43,7 @@ class Restorer
      *
      * @return array{safety_copy: string, tables: int, driver: string}
      */
-    protected function restoreSqlite(BackupArchive $archive, ?string $targetPath = null): array
+    protected function restoreSqlite(BackupArchive|string $source, ?string $targetPath = null): array
     {
         $targetPath ??= (string) config('database.connections.sqlite.database');
 
@@ -61,7 +62,7 @@ class Restorer
         $fresh = null;
 
         try {
-            $sql = BackupZip::withDatabaseDump($archive, fn (string $dump) => $dump);
+            $sql = BackupZip::withDatabaseDump($source, fn (string $dump) => $dump);
 
             $fresh = $targetPath.'.restore-'.bin2hex(random_bytes(4));
             $pdo = new \PDO('sqlite:'.$fresh, null, null, [\PDO::ATTR_ERRMODE => \PDO::ERRMODE_EXCEPTION]);
@@ -120,7 +121,7 @@ class Restorer
      *
      * @return array{safety_copy: string, tables: int, driver: string}
      */
-    protected function restoreMysql(BackupArchive $archive): array
+    protected function restoreMysql(BackupArchive|string $source): array
     {
         $config = config('database.connections.mysql');
         $database = (string) $config['database'];
@@ -131,7 +132,7 @@ class Restorer
         $sqlFile = dirname($safetyCopy).'/import-'.bin2hex(random_bytes(4)).'.sql';
         File::ensureDirectoryExists(dirname($safetyCopy));
 
-        $sql = BackupZip::withDatabaseDump($archive, fn (string $dump) => $dump);
+        $sql = BackupZip::withDatabaseDump($source, fn (string $dump) => $dump);
         file_put_contents($sqlFile, $sql);
 
         $connection = ! empty($config['unix_socket'])

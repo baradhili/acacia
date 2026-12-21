@@ -68,36 +68,10 @@ class ArchiveInventory
                 // columns — so a file moving under a different path
                 // never reads as a missing archive.
                 $present[$diskName.'|'.basename($file)] = true;
-                $bytes = $disk->size($file);
 
-                $archive = BackupArchive::firstOrNew([
-                    'disk' => $diskName,
-                    'name' => basename($file),
-                ]);
+                $archive = $this->register($diskName, $file);
 
-                $isNew = ! $archive->exists;
-                $resized = ! $isNew && $archive->bytes !== $bytes;
-                // A file marked missing that is present again (restored
-                // volume, reattached offsite disk) needs re-hashing and
-                // its status cleared even when the size is unchanged.
-                $returned = ! $isNew && $archive->status === BackupArchive::STATUS_MISSING;
-
-                $archive->path = $file;
-                $archive->bytes = $bytes;
-
-                if ($isNew || $resized || $returned) {
-                    $archive->sha256 = $this->hash($diskName, $file);
-                    $archive->status = BackupArchive::STATUS_OK;
-                    $archive->verified_at = now();
-                }
-
-                if (! $archive->backed_up_at) {
-                    $archive->backed_up_at = Carbon::createFromTimestamp($disk->lastModified($file));
-                }
-
-                $archive->save();
-
-                if ($isNew) {
+                if ($archive->wasRecentlyCreated) {
                     $new[] = $archive;
                 }
             }
@@ -119,6 +93,47 @@ class ArchiveInventory
             'unreachable' => array_values($unreachable),
             'inaccessible' => array_values($inaccessible),
         ];
+    }
+
+    /**
+     * Upsert the inventory row for a file present on a disk, hashing
+     * whenever the recorded checksum would not describe the file as
+     * landed — new, resized, or back from a `missing` spell (restored
+     * volume, reattached offsite disk). Shared by reconcile()'s walk
+     * and by restores that found an archive the inventory has never
+     * seen (the disaster-recovery case, where the inventory itself
+     * was lost with the database it lived in).
+     */
+    public function register(string $diskName, string $path): BackupArchive
+    {
+        $disk = Storage::disk($diskName);
+        $bytes = $disk->size($path);
+
+        $archive = BackupArchive::firstOrNew([
+            'disk' => $diskName,
+            'name' => basename($path),
+        ]);
+
+        $isNew = ! $archive->exists;
+        $resized = ! $isNew && $archive->bytes !== $bytes;
+        $returned = ! $isNew && $archive->status === BackupArchive::STATUS_MISSING;
+
+        $archive->path = $path;
+        $archive->bytes = $bytes;
+
+        if ($isNew || $resized || $returned) {
+            $archive->sha256 = $this->hash($diskName, $path);
+            $archive->status = BackupArchive::STATUS_OK;
+            $archive->verified_at = now();
+        }
+
+        if (! $archive->backed_up_at) {
+            $archive->backed_up_at = Carbon::createFromTimestamp($disk->lastModified($path));
+        }
+
+        $archive->save();
+
+        return $archive;
     }
 
     /**

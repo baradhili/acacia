@@ -8,9 +8,11 @@ use App\Models\Client;
 use App\Models\User;
 use App\Services\Backups\ArchiveInventory;
 use App\Services\Backups\BackupRunner;
+use App\Services\Backups\DiskAccess;
 use App\Services\Backups\IntegrityService;
 use App\Services\Backups\Restorer;
 use App\Services\Backups\RestoreTester;
+use Illuminate\Console\Command;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\File;
@@ -367,5 +369,210 @@ class BackupIntegrityAndRestoreTest extends TestCase
 
         $test = app(RestoreTester::class)->test($archive);
         $this->assertSame('passed', $test->status, $test->message);
+    }
+
+    /**
+     * Pin DiskAccess to a fake open_basedir so the reachability guards
+     * fire on hosts whose own ini is unrestricted.
+     *
+     * @param  list<string>  $allowed
+     */
+    protected function restrictOpenBasedirTo(array $allowed): void
+    {
+        $this->app->instance(
+            DiskAccess::class,
+            new class(implode(PATH_SEPARATOR, $allowed)) extends DiskAccess
+            {
+                public function __construct(private readonly string $restriction) {}
+
+                protected function openBasedir(): string
+                {
+                    return $this->restriction;
+                }
+            },
+        );
+    }
+
+    public function test_the_restorer_accepts_a_zip_from_anywhere_on_the_filesystem(): void
+    {
+        Client::factory()->count(2)->create();
+
+        $archive = $this->runBackup();
+
+        // The rescue scenario: the zip lives outside every managed
+        // disk — copied off a usb stick, scp'd in mid-disaster.
+        $anywhere = sys_get_temp_dir().'/erp-anywhere-'.uniqid();
+        File::ensureDirectoryExists($anywhere);
+        $rescue = $anywhere.'/rescue.zip';
+        copy($this->zipPath($archive), $rescue);
+
+        $target = sys_get_temp_dir().'/erp-anywhere-target-'.uniqid().'.sqlite';
+        file_put_contents($target, 'stale');
+
+        try {
+            $result = app(Restorer::class)->restore($rescue, $target);
+
+            $this->assertSame('sqlite', $result['driver']);
+            $this->assertGreaterThan(5, $result['tables']);
+            $this->assertFileExists($result['safety_copy']);
+
+            $check = new \PDO('sqlite:'.$target);
+            $this->assertSame(2, (int) $check->query('SELECT COUNT(*) FROM clients')->fetchColumn());
+            $check = null;
+        } finally {
+            File::deleteDirectory($anywhere);
+            @unlink($target);
+            foreach (glob($target.'.*') ?: [] as $leftover) {
+                @unlink($leftover);
+            }
+        }
+    }
+
+    public function test_restore_from_a_path_dry_runs_without_force(): void
+    {
+        $archive = $this->runBackup();
+        $path = $this->zipPath($archive);
+
+        $this->artisan('backups:restore', ['--path' => $path])
+            ->expectsOutputToContain("Would restore the database from {$path}")
+            ->expectsOutputToContain('not inventoried')
+            ->assertSuccessful();
+    }
+
+    public function test_a_zip_from_anywhere_can_be_restore_tested(): void
+    {
+        $archive = $this->runBackup();
+
+        $anywhere = sys_get_temp_dir().'/erp-path-test-'.uniqid();
+        File::ensureDirectoryExists($anywhere);
+        $rescue = $anywhere.'/rescue.zip';
+        copy($this->zipPath($archive), $rescue);
+
+        try {
+            $this->artisan('backups:test-restore', ['--path' => $rescue])
+                ->expectsOutputToContain('PASSED')
+                ->assertSuccessful();
+
+            // The recorded row carries the path and no archive link —
+            // the verdict rests on the integrity check alone.
+            $test = BackupRestoreTest::first();
+            $this->assertSame('passed', $test->status, $test->message);
+            $this->assertNull($test->backup_archive_id);
+            $this->assertSame(realpath($rescue), $test->file);
+            $this->assertStringContainsString('no snapshot reference', $test->message);
+
+            $this->assertEmpty(glob(storage_path('app/backup-restore/*.sqlite')));
+        } finally {
+            File::deleteDirectory($anywhere);
+        }
+    }
+
+    public function test_an_archive_on_disk_but_missing_from_the_inventory_is_registered_and_tested(): void
+    {
+        $archive = $this->runBackup();
+        $name = $archive->name;
+
+        // The disaster: the inventory was lost with the database it
+        // lives in; the zip is still on the destination disk.
+        BackupArchive::query()->delete();
+        $this->assertDatabaseCount('backup_archives', 0);
+
+        $this->artisan('backups:test-restore', ['--disk' => 'backups', '--file' => $name])
+            ->expectsOutputToContain('not in the inventory')
+            ->assertSuccessful();
+
+        $registered = BackupArchive::sole();
+        $this->assertSame('backups', $registered->disk);
+        $this->assertSame($name, $registered->name);
+        $this->assertSame(BackupArchive::STATUS_OK, $registered->status);
+        $this->assertNotNull($registered->sha256);
+
+        $test = BackupRestoreTest::first();
+        $this->assertSame('passed', $test->status, $test->message);
+        $this->assertSame($registered->id, $test->backup_archive_id);
+    }
+
+    public function test_a_path_directory_lists_the_archives_under_it(): void
+    {
+        $archive = $this->runBackup();
+
+        // Point at the disk root, not the {backup name}/ folder inside
+        // it — the listing looks one level deep, as another instance's
+        // backups directory would need.
+        $this->artisan('backups:restore', ['--path' => $this->backupPath])
+            ->expectsOutputToContain('newest first')
+            ->expectsOutputToContain($archive->name)
+            ->assertExitCode(Command::INVALID);
+
+        $this->artisan('backups:test-restore', ['--path' => $this->backupPath])
+            ->expectsOutputToContain($archive->name)
+            ->assertExitCode(Command::INVALID);
+
+        // Nothing restored, nothing tested — no rows beyond the run.
+        $this->assertDatabaseCount('backup_restore_tests', 0);
+    }
+
+    public function test_a_path_directory_with_no_archives_says_so(): void
+    {
+        $empty = sys_get_temp_dir().'/erp-empty-backups-'.uniqid();
+        File::ensureDirectoryExists($empty);
+
+        try {
+            $this->artisan('backups:restore', ['--path' => $empty])
+                ->expectsOutputToContain('holds no backup zips')
+                ->assertExitCode(Command::INVALID);
+        } finally {
+            File::deleteDirectory($empty);
+        }
+    }
+
+    public function test_restore_refuses_a_path_that_does_not_exist(): void
+    {
+        $this->artisan('backups:restore', ['--path' => '/no/such/rescue.zip'])
+            ->expectsOutputToContain('No backup archive or directory exists at /no/such/rescue.zip')
+            ->assertFailed();
+    }
+
+    public function test_restore_refuses_a_path_outside_open_basedir(): void
+    {
+        $blocked = sys_get_temp_dir().'/erp-blocked-'.uniqid();
+        File::ensureDirectoryExists($blocked);
+        file_put_contents($blocked.'/rescue.zip', 'zip bytes');
+
+        $this->restrictOpenBasedirTo(['/var/www/erp']);
+
+        try {
+            $this->artisan('backups:restore', ['--path' => $blocked.'/rescue.zip'])
+                ->expectsOutputToContain('open_basedir restriction')
+                ->assertFailed();
+        } finally {
+            File::deleteDirectory($blocked);
+        }
+    }
+
+    public function test_restore_rejects_path_and_file_together(): void
+    {
+        $this->artisan('backups:restore', ['--path' => '/tmp/a.zip', '--file' => 'b.zip'])
+            ->expectsOutputToContain('not both')
+            ->assertExitCode(Command::INVALID);
+    }
+
+    public function test_the_disk_fallback_only_reads_destination_disks(): void
+    {
+        // 'public' is a configured disk but not a backup destination.
+        $this->artisan('backups:restore', ['--disk' => 'public', '--file' => 'x.zip'])
+            ->expectsOutputToContain('not a backup destination disk')
+            ->assertFailed();
+
+        $this->artisan('backups:restore', ['--disk' => 'nowhere', '--file' => 'x.zip'])
+            ->expectsOutputToContain('not configured in filesystems.disks')
+            ->assertFailed();
+    }
+
+    public function test_the_disk_fallback_reports_a_file_no_destination_disk_holds(): void
+    {
+        $this->artisan('backups:restore', ['--disk' => 'backups', '--file' => 'never-created.zip'])
+            ->expectsOutputToContain('no destination disk holds')
+            ->assertFailed();
     }
 }

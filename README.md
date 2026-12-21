@@ -231,6 +231,7 @@ Built on IFRS reports, extended with project/PO reports. The IFRS statements and
 - **GST/BAS Report** (Australian Taxation Office format-ready) — *Taxation module*
 - **BAS settlements & PAYG-I accruals** — quarterly income tax instalment accruals (instalment income × the ATO-notified `BAS_INSTALLMENT_RATE`) and ATO payment/refund journals netting GST, PAYG withholding, instalments and assessed tax — *Taxation module*
 - **ATO Company Tax Report** (NAT 0656 label mapping, cash-basis/GST-exclusive, V01–V13 validation checks — see `docs/ATO_tax_report_spec.md`) — *Taxation module*
+- **Wage Payments** — every payee's financial-year wages (hours, gross, PAYG withheld, super, net) beside the PAYG and super still to remit on their behalf, drilling into a per-payee payroll report; the same owed figures sit on the payroll employee list and view — *Payroll module*
 - Company Details (ABN/TFN/ACN, registered address, directors and shareholder registry)
 - Prepayment Amortisation Schedule
 - Income by Customer · Expenses by Category
@@ -284,6 +285,7 @@ Built on IFRS reports, extended with project/PO reports. The IFRS statements and
 - AES-encrypted archives; SHA-256 inventory with daily corrupt/missing detection
 - Source integrity snapshots (file hashes + row counts) with change reports
 - One-click test restore into a scratch database (live data untouched); live `backups:restore` takes a safety backup first and rolls back on failure
+- Restore from anywhere: `--path` takes a zip from any filesystem location, and `--disk/--file` fall back to searching the destination disks when the inventory is gone (fresh-server disaster recovery)
 
 ---
 

@@ -78,7 +78,9 @@ BACKUP_S3_BUCKET=acacia-backups
 # Encryption (strongly recommended in production)
 BACKUP_ARCHIVE_PASSWORD=long-random-secret
 
-# Failure notifications
+# Failure notifications — failure mails carry the error message and
+# destination facts only; the full stack trace lives in the
+# application log (the mail says as much).
 BACKUP_NOTIFICATION_EMAIL=admin@example.com
 
 # Retention — spatie's cascading GFS tiers, defaults shown. Everything
@@ -113,7 +115,17 @@ The scheduler needs the usual cron entry:
 ```bash
 php artisan backups:test-restore                 # newest ok archive
 php artisan backups:test-restore --file=2026-10-07-04-00-00.zip
+php artisan backups:test-restore --path=/mnt/usb/rescue.zip       # any zip on this filesystem
 ```
+
+Sources resolve exactly like `backups:restore`'s (see below):
+`--disk/--file` finds the inventory row, and when there is none —
+the fresh-server case, where the inventory was lost with the
+database — searches the destination disks and registers what it
+finds; `--path` tests any zip on this filesystem. Ad-hoc archives
+have no integrity snapshot to compare row counts against, so their
+verdict rests on the engine's integrity check alone (the recorded
+result says so).
 
 Extracts the dump and rebuilds it into a scratch database of the
 dump's own engine — a sqlite file under `storage/app/backup-restore/`
@@ -147,7 +159,50 @@ the reason and nothing else is affected.
 php artisan backups:restore                      # lists recent archives, explains
 php artisan backups:restore --file=2026-10-07-04-00-00.zip          # dry run
 php artisan backups:restore --file=2026-10-07-04-00-00.zip --force  # actually restores
+php artisan backups:restore --path=/mnt/usb/rescue.zip --force      # any zip on this filesystem
 ```
+
+A source resolves in two modes. `--disk/--file` uses the inventory
+row; when there is none it searches the destination disks (trying
+the file name and its `{BACKUP_NAME}/` prefix) and registers what it
+finds — so a fresh server with an empty inventory can restore
+straight from the `s3-backups` or `offsite` destination. Only
+destination disks are searched, and a freshly registered archive
+says so (nothing has verified it before). `--path` restores any zip
+on this filesystem — the rescue download, the usb stick, a copy
+fetched from storage by hand; the command warns that no checksum has
+ever been verified for it. A `--path` **directory** lists the
+archives under it (itself and one level of subdirectories deep —
+spatie stores archives under the `{BACKUP_NAME}/` prefix), newest
+first, so you can pick one instead of knowing its name upfront.
+Paths outside the paths `open_basedir` allows are refused with the
+fix-it message.
+
+#### Restoring from another instance
+
+To pull a backup across from a second Acacia install (a scratch
+copy, the old server, another firm's books on a new one):
+
+```bash
+php artisan backups:restore --path=../erp/storage/app/backups/   # lists the archives there
+php artisan backups:test-restore --path=../erp/storage/app/backups/acacia/<newest>.zip
+php artisan backups:restore --path=../erp/storage/app/backups/acacia/<newest>.zip --force
+```
+
+Two things must line up for a cross-instance restore to work:
+
+- **Archive password** — the other instance's zips decrypt with its
+  own `BACKUP_ARCHIVE_PASSWORD`; set this instance's env to match
+  for the restore (or temporarily point at that instance's `.env`),
+  then restore it afterwards.
+- **Database engine** — the dump speaks the engine the *other*
+  instance ran. A sqlite dump cannot import into MySQL and vice
+  versa; the instances must share the engine (the scratch
+  test-restore settles the question safely before anything live).
+
+Foreign archives carry no integrity snapshot here, so the
+test-restore's verdict rests on the integrity check alone — and the
+restored database *replaces* this instance's, inventory included.
 
 The command always takes a **fresh pre-restore backup first** and the
 restorer keeps its own safety copy; a failed restore rolls back to
@@ -177,10 +232,22 @@ unzip -j /backups/acacia/2026-10-07-04-00-00.zip 'storage/app/public/uploads/202
 1. Provision the host, clone the repository, `composer install`.
 2. Restore `.env` from the archive (or rebuild it; the archive's copy
    includes the backup password itself — keep that secret safe).
-3. Point `BACKUP_PATH`/disks at the backup location.
-4. `php artisan backups:restore --file=<newest>.zip --force`.
-5. `composer dump-autoload && php artisan migrate:status`, restart
-   workers, spot-check the books.
+3. Bring the archive within reach — the inventory is empty on a fresh
+   server (it lived in the lost database), but the restore commands
+   fall back to searching the destination disks, and `--path` takes a
+   zip from anywhere:
+   - **Remote destination:** set the `BACKUP_S3_*` env and add
+     `s3-backups` to `BACKUP_DESTINATION_DISKS`, then
+     `php artisan backups:restore --disk=s3-backups --file=<newest>.zip --force`.
+     (The GUI-configured `offsite` disk cannot be used *before* the
+     restore — its credentials live in the database being restored —
+     so use the env disk, or reconfigure offsite from the Backups
+     page after a fresh `migrate` and an admin login.)
+   - **Any local copy:** download/scp the zip anywhere the PHP process
+     can read, then `php artisan backups:restore --path=/tmp/rescue.zip --force`.
+4. `composer dump-autoload && php artisan migrate:status`, restart
+   workers, spot-check the books. The archive restored from is now in
+   the inventory — `backups:verify` re-checks it from here on.
 
 ## Encryption and key rotation
 
