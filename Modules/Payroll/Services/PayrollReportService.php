@@ -43,7 +43,9 @@ use Modules\Payroll\Models\Payslip;
  * thus clears before any payslip, as the oldest accrual of all. Credit
  * that lands inside the accruals cannot be told from unpaid accruals
  * and reads as owed on the newest pay days. Only processed runs count
- * — a draft's payslips have posted nothing.
+ * — a draft's payslips have posted nothing — and only runs whose pay
+ * day has arrived: the balance is as at now, and a future-dated run's
+ * journals are not in it yet.
  */
 class PayrollReportService
 {
@@ -203,9 +205,12 @@ class PayrollReportService
 
     /**
      * Everything processed payroll has posted for the entity, oldest
-     * pay day first — the order the allocation walks. Each payslip
-     * carries its run's dates and frequency, so no report needs a
-     * second query.
+     * pay day first — the order the allocation walks. A run whose pay
+     * day has not arrived is excluded: nothing rejects processing a
+     * future-dated run, but balanceAt cuts the ledger off at today, so
+     * its journals are not in the as-at-now balance yet — it joins the
+     * reports the day it is paid. Each payslip carries its run's dates
+     * and frequency, so no report needs a second query.
      *
      * @return Collection<int, Payslip>
      */
@@ -215,6 +220,7 @@ class PayrollReportService
             ->join('pay_runs as run', 'run.id', '=', 'payslips.pay_run_id')
             ->where('run.entity_id', $entity->id)
             ->where('run.status', PayRun::STATUS_PROCESSED)
+            ->where('run.payment_date', '<=', now()->toDateString())
             ->orderBy('run.payment_date')
             ->orderBy('payslips.id')
             ->get([

@@ -303,6 +303,37 @@ class PayrollReportTest extends TestCase
         $this->assertSame([], $this->reports->owed($this->entity)['employees']);
     }
 
+    public function test_a_future_dated_run_joins_the_reports_on_its_pay_day(): void
+    {
+        $jane = $this->employee();
+        $this->pay($jane, '2026-09-15');
+
+        // Nothing rejects processing a run dated after today, but its
+        // journals are not in the as-at-now balance — so the reports
+        // hold it back rather than let it eat the settled amount that
+        // is really Jane's.
+        $sam = $this->employee(['name' => 'Sam Future', 'hourly_rate' => 40]);
+        $this->pay($sam, '2026-10-31');
+
+        $owed = $this->reports->owed($this->entity);
+        $this->assertEquals(854.0, $owed['employees'][$jane->id]['payg']);
+        $this->assertEquals(456.0, $owed['employees'][$jane->id]['super']);
+        $this->assertArrayNotHasKey($sam->id, $owed['employees']);
+        $this->assertEquals(854.0, $owed['liabilities']['payg']['accrued']);
+
+        $report = $this->reports->employeeReport($this->entity, $sam, null);
+        $this->assertSame([], $report['payments']);
+        $this->assertSame([], $report['outstanding']);
+
+        // Today moves past the pay day: the run is in the balance, and
+        // the reports carry it.
+        $this->travelTo(Carbon::parse('2026-11-02 09:00'));
+
+        $owed = $this->reports->owed($this->entity);
+        $this->assertEquals(610.0, $owed['employees'][$sam->id]['payg']);
+        $this->assertEquals(854.0 + 610.0, $owed['liabilities']['payg']['accrued']);
+    }
+
     public function test_an_unresolvable_account_leaves_everything_owed(): void
     {
         $jane = $this->employee();
