@@ -1,0 +1,711 @@
+#!/usr/bin/env bash
+#
+# bin/deploy — atomic release deployer for Acacia.
+#
+# Builds a git ref from this repository into a fresh release directory
+# on the local production server, then flips a `current` symlink at
+# cutover. The previous release stays on disk, so code rollback is one
+# symlink swap (`bin/deploy rollback`). Rollback never touches data —
+# restoring data is the backup suite's job
+# (docs/runbooks/backup-restore.md).
+#
+# Subcommands:
+#   init      one-time: create the releases tree at DEPLOY_PATH and
+#             deploy the first release (prints the nginx/cron changes
+#             to make by hand — it never edits the running server)
+#   deploy    build + cutover a new release
+#   rollback  swap `current` back to the previous release (or --to=NAME)
+#   status    current release, what's on disk, deploy log tail
+#
+# Reads deploy.conf (see deploy.conf.example); --conf=/path overrides.
+# Safety rules: never generates or copies .env from the dev tree, never
+# runs backups:* outside the prod tree, never prints .env values, never
+# modifies nginx/cron/supervisor.
+
+set -Eeuo pipefail
+
+REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+STEP="startup"
+PHP_SHIM_DIR=""
+PENDING_RELEASE=""
+
+cleanup() {
+    [[ -n "$PHP_SHIM_DIR" && -d "$PHP_SHIM_DIR" ]] && rm -rf "$PHP_SHIM_DIR"
+    # A release that never became `current` is incomplete — remove it.
+    if [[ -n "$PENDING_RELEASE" && -d "$PENDING_RELEASE" ]]; then
+        local cur=""
+        cur="$(current_target 2>/dev/null || true)"
+        [[ "$PENDING_RELEASE" == "$cur" ]] || rm -rf "$PENDING_RELEASE"
+    fi
+    return 0
+}
+trap cleanup EXIT
+
+on_err() {
+    printf '[fail] %s deploy aborted during: %s\n' "$(date '+%F %T')" "$STEP" >&2
+    printf '       the app may be in maintenance mode — try `bin/deploy rollback`,\n' >&2
+    printf '       or fix the cause and rerun the same deploy command.\n' >&2
+}
+trap 'on_err' ERR
+
+if [[ -t 1 ]]; then
+    C_INFO=$'\e[36m'; C_OK=$'\e[32m'; C_WARN=$'\e[33m'; C_ERR=$'\e[31m'; C_OFF=$'\e[0m'
+else
+    C_INFO=""; C_OK=""; C_WARN=""; C_ERR=""; C_OFF=""
+fi
+log()  { printf '%s[info]%s %s\n'  "$C_INFO" "$C_OFF" "$*"; }
+ok()   { printf '%s[ ok ]%s %s\n'  "$C_OK"   "$C_OFF" "$*"; }
+warn() { printf '%s[warn]%s %s\n'  "$C_WARN" "$C_OFF" "$*" >&2; }
+die()  { printf '%s[fail]%s %s\n'  "$C_ERR"  "$C_OFF" "$*" >&2; exit 1; }
+
+usage() {
+    sed -n '2,30p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
+    cat <<'EOF'
+
+Usage:
+  bin/deploy [--conf=FILE] init    [--env-from=FILE] [--from=OLD_PROD_ROOT]
+                                        [--ref=REF] [--yes] [--no-backup]
+  bin/deploy [--conf=FILE] deploy  [--ref=REF] [--dry-run] [--no-backup]
+                                        [--yes] [--no-fetch]
+  bin/deploy [--conf=FILE] rollback [--to=RELEASE_NAME] [--yes]
+  bin/deploy [--conf=FILE] status
+
+  --conf=FILE     config to use (default: deploy.conf beside the repo,
+                  or $DEPLOY_CONF)
+  --ref=REF       git ref to deploy: origin branch, tag or SHA
+                  (default DEPLOY_REF from config)
+  --dry-run       resolve and print the plan, change nothing
+  --no-backup     skip the pre-migration backups:run (at your own risk)
+  --yes           do not ask for confirmation
+  --no-fetch      do not git fetch origin first (offline deploys)
+  --env-from=FILE import this .env as shared/.env during init
+  --from=DIR      existing prod root: rsync its storage/ and copy its
+                  modules_statuses.json into shared/
+  --to=NAME       specific release to roll back to
+EOF
+}
+
+# ------------------------------------------------------------- config -----
+
+CONF=""
+OPT_REF=""
+DRY_RUN=0
+ASSUME_YES=0
+DO_BACKUP=""          # empty: use config value; 0/1 after flag parsing
+NO_FETCH=0
+ENV_FROM=""
+FROM_ROOT=""
+ROLLBACK_TO=""
+
+# Pull --conf= out of any position, keep the rest for the subcommand.
+ARGS=()
+for a in "$@"; do
+    if [[ "$a" == --conf=* ]]; then CONF="${a#--conf=}"; else ARGS+=("$a"); fi
+done
+set -- "${ARGS[@]}"
+CMD="${1:-help}"
+[[ $# -gt 0 ]] && shift
+
+DEPLOY_PATH="" DEPLOY_REF="" DEPLOY_PHP_BIN="" DEPLOY_COMPOSER=""
+DEPLOY_KEEP="" DEPLOY_HEALTH_URL="" DEPLOY_BACKUP="" DEPLOY_FPM_RELOAD=""
+STATE_DIR="" RELEASES_DIR="" SHARED_DIR="" CURRENT=""
+
+load_conf() {
+    CONF="${CONF:-${DEPLOY_CONF:-$REPO_ROOT/deploy.conf}}"
+    [[ -f "$CONF" ]] || die "config not found: $CONF — copy deploy.conf.example to deploy.conf and set DEPLOY_PATH"
+    # shellcheck disable=SC1090
+    source "$CONF"
+    [[ -n "$DEPLOY_PATH" ]] || die "DEPLOY_PATH must be set in $CONF"
+    [[ "$DEPLOY_PATH" == /* ]] || die "DEPLOY_PATH must be absolute: $DEPLOY_PATH"
+    DEPLOY_REF="${DEPLOY_REF:-origin/main}"
+    DEPLOY_PHP_BIN="${DEPLOY_PHP_BIN:-php}"
+    DEPLOY_COMPOSER="${DEPLOY_COMPOSER:-composer}"
+    DEPLOY_KEEP="${DEPLOY_KEEP:-5}"
+    DEPLOY_HEALTH_URL="${DEPLOY_HEALTH_URL:-}"
+    DEPLOY_BACKUP="${DEPLOY_BACKUP:-1}"
+    DEPLOY_FPM_RELOAD="${DEPLOY_FPM_RELOAD:-}"
+    # flag override (--no-backup) beats the config value
+    DO_BACKUP="${DO_BACKUP:-$DEPLOY_BACKUP}"
+    STATE_DIR="$DEPLOY_PATH/.deploy-state"
+    RELEASES_DIR="$DEPLOY_PATH/releases"
+    SHARED_DIR="$DEPLOY_PATH/shared"
+    CURRENT="$DEPLOY_PATH/current"
+}
+
+require_command() { command -v "$1" >/dev/null 2>&1 || die "required command not found: $1"; }
+
+# Resolve DEPLOY_PHP_BIN to the real binary behind any version-manager
+# shim (phpenv et al). A PATH shim ahead of phpenv's own shims would
+# recurse — phpenv re-dispatches through `php` on PATH — so the shim we
+# install must point at the actual ELF binary. PHP_BINARY covers child
+# tools that honour it instead. A phpenv version can be pinned by
+# setting PHPENV_VERSION in deploy.conf.
+setup_php_shim() {
+    require_command "$DEPLOY_PHP_BIN"
+    require_command git
+    local path real
+    path="$(command -v "$DEPLOY_PHP_BIN")"
+    real=""
+    if command -v phpenv >/dev/null 2>&1 && phpenv which "$DEPLOY_PHP_BIN" >/dev/null 2>&1; then
+        real="$(phpenv which "$DEPLOY_PHP_BIN")"
+    fi
+    if [[ -z "$real" || ! -x "$real" ]]; then
+        real="$(readlink -f "$path")"
+    fi
+    if [[ "$(head -c 4 "$real" 2>/dev/null)" == $'\x7fELF' ]]; then
+        PHP_SHIM_DIR="$(mktemp -d)"
+        ln -s "$real" "$PHP_SHIM_DIR/php"
+        export PATH="$PHP_SHIM_DIR:$PATH"
+    else
+        warn "could not resolve $DEPLOY_PHP_BIN to a plain binary ($real) — skipping PATH shim; child 'php' calls use the ambient environment"
+    fi
+    export PHP_BINARY="$real"
+    log "using PHP: $("$real" -r 'echo PHP_VERSION;') ($real)"
+}
+
+# Run composer the way its file needs. A phar or plain PHP file starts
+# with `<?php`; a PHP script carrying a php shebang (`#!/usr/bin/php…`)
+# must ALSO go through our php — direct execution would use the
+# shebang's interpreter and ignore DEPLOY_PHP_BIN. Anything else (bash
+# wrapper, binary) is executed directly. Probing with
+# `php <file> --version` is not safe — php happily prints a shell
+# wrapper as text and exits 0.
+composer_cmd() {
+    local first
+    first="$(head -n 1 "$DEPLOY_COMPOSER" 2>/dev/null || true)"
+    if [[ "$first" == '<?php'* || "$first" == '#!'*php* ]]; then
+        php "$DEPLOY_COMPOSER" "$@"
+    else
+        "$DEPLOY_COMPOSER" "$@"
+    fi
+}
+
+acquire_lock() {
+    mkdir -p "$STATE_DIR"
+    exec 9>"$STATE_DIR/lock"
+    flock -n 9 || die "another deploy/rollback is already running ($STATE_DIR/lock)"
+}
+
+confirm() {
+    [[ "$ASSUME_YES" -eq 1 ]] && return 0
+    local answer
+    read -r -p "$1 [y/N] " answer
+    [[ "$answer" == "y" || "$answer" == "Y" || "$answer" == "yes" ]]
+}
+
+current_target() { readlink "$CURRENT" 2>/dev/null || true; }
+
+meta_get() { # dir key
+    sed -n "s/^$2=//p" "$1/.deploy-meta" 2>/dev/null | head -1
+}
+
+# ------------------------------------------------------------ app steps ---
+
+artisan() { # dir args...
+    local dir="$1"; shift
+    (cd "$dir" && php artisan "$@")
+}
+
+app_url() {
+    # "none" explicitly disables the health check (test rigs); an unset
+    # value falls back to APP_URL from shared/.env.
+    if [[ "$DEPLOY_HEALTH_URL" == "none" ]]; then
+        echo ""
+    elif [[ -n "$DEPLOY_HEALTH_URL" ]]; then
+        echo "$DEPLOY_HEALTH_URL"
+    else
+        { sed -n 's/^APP_URL=//p' "$SHARED_DIR/.env" 2>/dev/null || true; } | tr -d "\"'" | head -1
+    fi
+}
+
+health_check() { # url
+    local url="$1" i
+    if [[ -z "$url" ]]; then
+        warn "no health URL (DEPLOY_HEALTH_URL or APP_URL in shared/.env) — skipping check"
+        return 0
+    fi
+    for i in 1 2 3 4 5; do
+        if curl -fsS --max-time 15 "$url/up" >/dev/null 2>&1; then
+            ok "health check passed: $url/up"
+            return 0
+        fi
+        log "health check attempt $i/5 failed, retrying in 3s"
+        sleep 3
+    done
+    return 1
+}
+
+resolve_ref() { # sets REF SHA SHORT_SHA
+    REF="${OPT_REF:-$DEPLOY_REF}"
+    git -C "$REPO_ROOT" rev-parse --git-dir >/dev/null 2>&1 \
+        || die "$REPO_ROOT is not a git repository"
+    if [[ "$NO_FETCH" -eq 0 ]]; then
+        git -C "$REPO_ROOT" fetch --quiet origin \
+            || warn "git fetch failed — resolving against last-known local refs"
+    fi
+    SHA="$(git -C "$REPO_ROOT" rev-parse --verify --quiet "${REF}^{commit}")" \
+        || die "ref not found in $REPO_ROOT: $REF"
+    SHORT_SHA="$(git -C "$REPO_ROOT" rev-parse --short "$SHA")"
+    # The ref must be reachable from origin — remote-tracking refs of
+    # other remotes don't count, and neither do local-only commits or
+    # local-only tags (refs/tags holds unpushed tags too, so a tag is
+    # only accepted when the exact tag exists on origin itself).
+    if ! git -C "$REPO_ROOT" for-each-ref --contains "$SHA" \
+            --format='%(refname)' refs/remotes/origin 2>/dev/null | grep -q .; then
+        local published="" tg
+        while IFS= read -r tg; do
+            [[ -n "$tg" ]] || continue
+            if git -C "$REPO_ROOT" ls-remote --tags origin "refs/tags/$tg" 2>/dev/null | grep -q .; then
+                published="$tg"
+                break
+            fi
+        done < <(git -C "$REPO_ROOT" tag --points-at "$SHA" 2>/dev/null)
+        if [[ -z "$published" ]]; then
+            die "$SHORT_SHA is not reachable from any origin branch or published tag — push it first (every deploy must be reproducible from origin)"
+        fi
+        log "ref verified via published tag $published"
+    fi
+}
+
+require_space() { # path min_bytes
+    local avail
+    avail="$(df -Pk "$1" | awk 'NR==2 {print $4}')"
+    [[ $((avail * 1024)) -gt "$2" ]] \
+        || die "not enough free space under $1 (need more than $(( $2 / 1024 / 1024 )) MB free for the build)"
+}
+
+build_release() { # dir sha
+    local dir="$1" sha="$2" tarball expected
+    PENDING_RELEASE="$dir"
+
+    STEP="export committed tree ($SHORT_SHA)"
+    mkdir -p "$dir"
+    tarball="$STATE_DIR/archive-$$.tar"
+    git -C "$REPO_ROOT" archive --format=tar --output="$tarball" "$sha"
+    tar -xf "$tarball" -C "$dir"
+    rm -f "$tarball"
+
+    STEP="link shared state (.env, storage, module statuses)"
+    ln -sfn "$SHARED_DIR/.env" "$dir/.env"
+    rm -rf "$dir/storage"
+    ln -sfn "$SHARED_DIR/storage" "$dir/storage"
+    ln -sfn "$SHARED_DIR/modules_statuses.json" "$dir/modules_statuses.json"
+
+    STEP="composer install (no-dev)"
+    require_command "$DEPLOY_COMPOSER"
+    (cd "$dir" && composer_cmd install --no-dev --optimize-autoloader \
+        --no-interaction --no-progress --prefer-dist)
+
+    STEP="npm ci + vite build"
+    require_command npm
+    (cd "$dir" && npm ci --ignore-scripts --no-audit --no-fund >/dev/null \
+        && npm run build >/dev/null)
+    rm -rf "$dir/node_modules"
+
+    STEP="public/storage link"
+    expected="$dir/storage/app/public"
+    if [[ -e "$dir/public/storage" || -L "$dir/public/storage" ]] \
+        && [[ "$(readlink "$dir/public/storage" 2>/dev/null || true)" != "$expected" ]]; then
+        rm -rf "$dir/public/storage"
+    fi
+    ln -sfn "$expected" "$dir/public/storage"
+
+    printf 'REF=%s\nSHA=%s\nBUILT=%s\n' "$REF" "$sha" "$(date '+%F %T')" > "$dir/.deploy-meta"
+    PENDING_RELEASE=""
+}
+
+# Fresh backup from the live tree. Refuses to let a deploy migrate while
+# a backup is mid-run or failed: a dump taken during migrations, or a
+# broken last line of defence, is worse than a delayed deploy.
+run_backup_in() { # dir
+    local dir="$1" out
+    if ! out="$(artisan "$dir" backups:run --force 2>&1)"; then
+        printf '%s\n' "$out" >&2
+        return 1
+    fi
+    printf '%s\n' "$out"
+    if grep -qiE 'already running|not due' <<<"$out"; then
+        return 1
+    fi
+    return 0
+}
+
+migrate_and_warm() { # dir
+    STEP="migrate (core)"
+    artisan "$1" migrate --force
+    STEP="migrate (modules)"
+    # Bare `module:migrate` prompts for a module selection and dies
+    # non-interactively (nwidart v13) — migrate each enabled module by
+    # name instead, using prod's own toggles from the shared statuses.
+    local m
+    while IFS= read -r m; do
+        [[ -d "$1/Modules/$m" ]] || continue
+        artisan "$1" module:migrate "$m" --force
+    done < <(php -r '$s = json_decode(file_get_contents($argv[1]), true) ?: [];
+        foreach ($s as $module => $enabled) { if ($enabled) echo $module, "\n"; }' \
+        "$1/modules_statuses.json")
+    STEP="warm caches (config, routes, views)"
+    artisan "$1" config:cache
+    artisan "$1" route:cache
+    artisan "$1" view:cache
+}
+
+flip_current() { # target-dir — atomic symlink swap
+    local tmp="$DEPLOY_PATH/.current.tmp.$$"
+    ln -sfn "$1" "$tmp"
+    mv -T "$tmp" "$CURRENT"
+}
+
+log_line() { # message
+    printf '%s | %s\n' "$(date '+%F %T')" "$*" >> "$STATE_DIR/deploys.log"
+}
+
+prune_releases() {
+    local cur prev r d i=0
+    cur="$(current_target)"
+    prev="$(cat "$STATE_DIR/previous-release" 2>/dev/null || true)"
+    while IFS= read -r r; do
+        [[ -z "$r" ]] && continue
+        d="$RELEASES_DIR/$r"
+        i=$((i + 1))
+        [[ "$d" == "$cur" || "$d" == "$prev" ]] && continue
+        if [[ $i -gt "$DEPLOY_KEEP" ]]; then
+            log "pruning old release $r"
+            rm -rf "$d"
+        fi
+    done < <(ls -1 "$RELEASES_DIR" 2>/dev/null | sort -r)
+}
+
+# ------------------------------------------------------------ commands ----
+
+cmd_init() {
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --env-from=*) ENV_FROM="${1#*=}" ;;
+            --from=*)     FROM_ROOT="${1#*=}" ;;
+            --ref=*)      OPT_REF="${1#*=}" ;;
+            --yes|-y)     ASSUME_YES=1 ;;
+            --no-backup)  DO_BACKUP=0 ;;
+            *) die "init: unknown option $1" ;;
+        esac
+        shift
+    done
+    load_conf
+    require_command rsync
+
+    if [[ -e "$DEPLOY_PATH" ]] && [[ -n "$(ls -A "$DEPLOY_PATH" 2>/dev/null)" ]]; then
+        # A tree init created but never finished (no `current`) can be
+        # resumed — deleting imported prod state to retry is worse.
+        # Anything else populated is refused outright.
+        if [[ ! -d "$DEPLOY_PATH/.deploy-state" ]] || [[ -e "$DEPLOY_PATH/current" || -L "$DEPLOY_PATH/current" ]]; then
+            die "DEPLOY_PATH exists and is not empty: $DEPLOY_PATH — init creates the releases tree fresh and refuses to touch an unrelated populated directory (deployed already? use \`bin/deploy deploy\`)"
+        fi
+        warn "resuming an unfinished init at $DEPLOY_PATH (no current release yet)"
+    fi
+    log "initialising releases tree at $DEPLOY_PATH"
+    mkdir -p "$RELEASES_DIR" "$SHARED_DIR" "$STATE_DIR"
+    acquire_lock
+    # Re-check under the lock: the resume test above ran unlocked, and a
+    # concurrent init may have completed its cutover since.
+    [[ -e "$CURRENT" || -L "$CURRENT" ]] \
+        && die "current appeared while starting — init already completed; use \`bin/deploy deploy\`"
+    setup_php_shim
+    tee_deploy_log
+
+    STEP="import .env"
+    if [[ ! -f "$SHARED_DIR/.env" ]]; then
+        if [[ -z "$ENV_FROM" || ! -f "$ENV_FROM" ]]; then
+            die "provide --env-from=/path/to/prod/.env (the running server's real .env — never a dev one), or place $SHARED_DIR/.env yourself and rerun"
+        fi
+        install -m 600 "$ENV_FROM" "$SHARED_DIR/.env"
+        ok "imported .env from $ENV_FROM (contents never read)"
+    fi
+
+    STEP="import storage / module statuses"
+    if [[ -n "$FROM_ROOT" ]]; then
+        [[ -d "$FROM_ROOT/storage" ]] || die "--from: no storage directory under $FROM_ROOT"
+        rsync -a "$FROM_ROOT/storage/" "$SHARED_DIR/storage/"
+        if [[ -f "$FROM_ROOT/modules_statuses.json" ]]; then
+            cp "$FROM_ROOT/modules_statuses.json" "$SHARED_DIR/modules_statuses.json"
+        elif [[ -f "$REPO_ROOT/modules_statuses.json" ]]; then
+            cp "$REPO_ROOT/modules_statuses.json" "$SHARED_DIR/modules_statuses.json"
+            warn "--from has no modules_statuses.json — used the repository's (all core modules enabled)"
+        fi
+        ok "imported storage and module statuses from $FROM_ROOT"
+        # Resume marker: a retried init that omits --from must still
+        # treat prod data as imported (the pre-init backup applies).
+        printf '%s\n' "$FROM_ROOT" > "$SHARED_DIR/.deploy-imported-from"
+    else
+        mkdir -p "$SHARED_DIR/storage/app/public" \
+                 "$SHARED_DIR/storage/framework/cache/data" \
+                 "$SHARED_DIR/storage/framework/sessions" \
+                 "$SHARED_DIR/storage/framework/testing" \
+                 "$SHARED_DIR/storage/framework/views" \
+                 "$SHARED_DIR/storage/logs"
+        [[ -f "$SHARED_DIR/modules_statuses.json" ]] \
+            || cp "$REPO_ROOT/modules_statuses.json" "$SHARED_DIR/modules_statuses.json"
+        ok "created empty shared storage (fresh install — no data imported)"
+    fi
+
+    resolve_ref
+    local new="$RELEASES_DIR/$(date '+%Y%m%d-%H%M%S')-$SHORT_SHA"
+    [[ -e "$new" ]] && new="$new-$$"
+    printf 'Acacia init: %s (%s) -> %s\n' "$REF" "$SHA" "$new"
+    confirm "Build and deploy this first release?" || die "aborted"
+    build_release "$new" "$SHA"
+
+    # First release: no `current` exists to put into maintenance mode. If
+    # real data was imported (--from, now or on an earlier attempt — see
+    # the marker), take the safety backup from the new release before
+    # migrating — it resolves the same shared .env/data.
+    if [[ -n "$FROM_ROOT" || -f "$SHARED_DIR/.deploy-imported-from" ]] && [[ "$DO_BACKUP" != "0" ]]; then
+        STEP="pre-init backup (backups:run --force)"
+        run_backup_in "$new" \
+            || die "pre-init backup failed — nothing has been migrated; fix backups and rerun init"
+    fi
+    migrate_and_warm "$new"
+    STEP="point current at the first release"
+    flip_current "$new"
+    health_check "$(app_url)" || warn "health check failed on first release — check shared/.env APP_URL and the web server docroot"
+    log_line "init    $SHORT_SHA $new"
+    prune_releases
+    ok "initialised $DEPLOY_PATH (release $SHORT_SHA)"
+    print_server_notes
+}
+
+print_server_notes() {
+    cat <<EOF
+
+The script never edits the running server. Make these changes by hand:
+
+ 1. nginx docroot (the vhost serving this app):
+        root $CURRENT/public;
+    then: nginx -t && systemctl reload nginx
+
+ 2. scheduler cron (adjust php to prod's version, e.g. php8.3):
+        * * * * * cd $CURRENT && php artisan schedule:run >> /dev/null 2>&1
+
+ 3. queue workers, if supervised — point the command at the symlink so
+    workers follow releases after \`artisan queue:restart\`:
+        command=php $CURRENT/artisan queue:work redis --sleep=3 --tries=3 --max-time=3600
+
+ 4. web-user write access to shared storage (same ACL pattern as the
+    backup runbook, docs/runbooks/backup-restore.md) if php-fpm runs as
+    a different user than this script.
+
+ Rollback is always: bin/deploy rollback   (code only — data restores
+ go through backups:restore, docs/runbooks/backup-restore.md).
+EOF
+}
+
+cmd_deploy() {
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --ref=*)     OPT_REF="${1#*=}" ;;
+            --dry-run)   DRY_RUN=1 ;;
+            --no-backup) DO_BACKUP=0 ;;
+            --yes|-y)    ASSUME_YES=1 ;;
+            --no-fetch)  NO_FETCH=1 ;;
+            *) die "deploy: unknown option $1" ;;
+        esac
+        shift
+    done
+    load_conf
+    [[ -d "$RELEASES_DIR" ]] || die "$DEPLOY_PATH has no releases tree — run \`bin/deploy init\` first"
+    setup_php_shim
+    require_space "$DEPLOY_PATH" 3000000000
+    resolve_ref
+
+    local new="$RELEASES_DIR/$(date '+%Y%m%d-%H%M%S')-$SHORT_SHA"
+    [[ -e "$new" ]] && new="$new-$$"
+    local cur; cur="$(current_target)"
+    printf 'Acacia deploy\n  ref:      %s (%s)\n  from:     %s\n  into:     %s\n  health:   %s\n' \
+        "$REF" "$SHA" "${cur:-<none>}" "$new" "$(app_url || echo '<unset>')"
+
+    if [[ "$DRY_RUN" -eq 1 ]]; then
+        cat <<EOF
+  dry run — would:
+    1. build release $new (composer --no-dev, npm ci + vite build, storage link)
+    2. artisan down (current)
+    3. backups:run --force (current$( [[ "$DO_BACKUP" == "0" ]] && echo ' — SKIPPED by --no-backup' ))
+    4. queue:restart, migrate + module:migrate (new), config/route/view cache (new)
+    5. flip current -> $new
+    6. artisan up, queue:restart$( [[ -n "$DEPLOY_FPM_RELOAD" ]] && printf '\n    then: %s' "$DEPLOY_FPM_RELOAD" )
+    7. health check, prune old releases (keep $DEPLOY_KEEP)
+EOF
+        ok "dry run complete — nothing was changed"
+        return 0
+    fi
+
+    acquire_lock
+    tee_deploy_log
+    confirm "Deploy $SHORT_SHA now?" || die "aborted"
+    build_release "$new" "$SHA"
+
+    local old; old="$(current_target)"
+    if [[ -n "$old" ]]; then
+        STEP="maintenance mode on"
+        artisan "$CURRENT" down || die "could not enter maintenance mode"
+        if [[ "$DO_BACKUP" != "0" ]]; then
+            STEP="pre-deploy backup (backups:run --force)"
+            run_backup_in "$CURRENT" || die "pre-deploy backup failed — app left in maintenance mode; \`bin/deploy rollback\` or fix backups and rerun"
+        else
+            warn "--no-backup: migrating without a fresh backup"
+        fi
+        STEP="drain queue workers"
+        artisan "$CURRENT" queue:restart || true
+    fi
+
+    migrate_and_warm "$new"
+
+    STEP="flip current symlink"
+    flip_current "$new"
+    [[ -n "$old" ]] && printf '%s\n' "$old" > "$STATE_DIR/previous-release"
+
+    STEP="bring app back up"
+    artisan "$CURRENT" up || true
+    artisan "$CURRENT" queue:restart || true
+    if [[ -n "$DEPLOY_FPM_RELOAD" ]]; then
+        STEP="reload php-fpm"
+        $DEPLOY_FPM_RELOAD || warn "fpm reload command failed (non-fatal — opcache usually refreshes because each release is a new realpath)"
+    fi
+
+    STEP="health check"
+    if ! health_check "$(app_url)"; then
+        warn "health check failed — swapping back to the previous release"
+        local prev
+        prev="$(cat "$STATE_DIR/previous-release" 2>/dev/null || true)"
+        if [[ -n "$prev" && -d "$prev" ]]; then
+            flip_current "$prev"
+            printf '%s\n' "$new" > "$STATE_DIR/previous-release"
+            artisan "$CURRENT" config:cache && artisan "$CURRENT" route:cache && artisan "$CURRENT" view:cache || true
+            artisan "$CURRENT" up || true
+            artisan "$CURRENT" queue:restart || true
+            health_check "$(app_url)" || warn "previous release is failing the health check too — check storage/logs; data-side recovery: backups:restore (docs/runbooks/backup-restore.md)"
+            log_line "auto-rollback (health) from $SHORT_SHA to $prev"
+            die "deployed release failed its health check; rolled back to $prev — database NOT rolled back (migrations may have run; see backups:restore runbook if needed)"
+        else
+            die "health check failed and no previous release exists to fall back to — app left in maintenance mode; check storage/logs"
+        fi
+    fi
+
+    log_line "deploy  $SHORT_SHA $new (was ${old:-none})"
+    prune_releases
+    ok "deployed $SHORT_SHA -> $new (previous kept: ${old:-none})"
+}
+
+cmd_rollback() {
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --to=*)  ROLLBACK_TO="${1#*=}" ;;
+            --yes|-y) ASSUME_YES=1 ;;
+            *) die "rollback: unknown option $1" ;;
+        esac
+        shift
+    done
+    load_conf
+    [[ -e "$CURRENT" || -L "$CURRENT" ]] || die "no current release under $DEPLOY_PATH"
+    setup_php_shim
+    acquire_lock
+    tee_deploy_log
+
+    local cur target
+    cur="$(current_target)"
+    if [[ -n "$ROLLBACK_TO" ]]; then
+        target="$RELEASES_DIR/$ROLLBACK_TO"
+    else
+        target="$(cat "$STATE_DIR/previous-release" 2>/dev/null || true)"
+        if [[ -z "$target" || ! -d "$target" ]]; then
+            target="$(ls -1 "$RELEASES_DIR" | sort -r | grep -vxF "$(basename "$cur")" | head -1)"
+            target="${target:+$RELEASES_DIR/$target}"
+        fi
+    fi
+    [[ -n "$target" && -d "$target" ]] \
+        || die "no release to roll back to (tried: ${target:-<none>}) — list with: bin/deploy status"
+
+    printf 'rollback\n  from: %s\n  to:   %s (%s)\n' "$cur" "$target" "$(meta_get "$target" SHA)"
+    confirm "Swap current back?" || die "aborted"
+
+    STEP="maintenance mode on"
+    artisan "$CURRENT" down || true
+    STEP="flip current symlink"
+    flip_current "$target"
+    printf '%s\n' "$cur" > "$STATE_DIR/previous-release" # rolling back again re-advances
+    STEP="rewarm caches"
+    artisan "$CURRENT" config:cache && artisan "$CURRENT" route:cache && artisan "$CURRENT" view:cache
+    STEP="maintenance mode off"
+    artisan "$CURRENT" up
+    artisan "$CURRENT" queue:restart || true
+    if [[ -n "$DEPLOY_FPM_RELOAD" ]]; then
+        $DEPLOY_FPM_RELOAD || warn "fpm reload command failed (non-fatal)"
+    fi
+
+    STEP="health check"
+    health_check "$(app_url)" \
+        || warn "rolled-back release is failing the health check — check storage/logs; data-side recovery: backups:restore (docs/runbooks/backup-restore.md)"
+    log_line "rollback to $(meta_get "$target" SHA) $target"
+    ok "current -> $target (code only — the database was NOT touched)"
+}
+
+cmd_status() {
+    load_conf
+    local cur r d sha ref i=0
+    cur="$(current_target)"
+    printf 'config:     %s\n' "$CONF"
+    printf 'deploy root %s\n' "$DEPLOY_PATH"
+    if [[ -z "$cur" ]]; then
+        printf 'current:    (none — not initialised)\n'
+    else
+        printf 'current:    %s\n    ref %s, sha %s, built %s\n' \
+            "$cur" "$(meta_get "$cur" REF)" "$(meta_get "$cur" SHA)" "$(meta_get "$cur" BUILT)"
+        printf 'storage link: %s\n' "$(readlink "$cur/public/storage" 2>/dev/null || echo 'MISSING')"
+        printf 'shared .env:  %s\n' "$([[ -f "$SHARED_DIR/.env" ]] && echo present || echo MISSING)"
+    fi
+
+    printf '\nreleases (newest first, keep %s):\n' "$DEPLOY_KEEP"
+    while IFS= read -r r; do
+        [[ -z "$r" ]] && continue
+        i=$((i + 1))
+        d="$RELEASES_DIR/$r"
+        printf '  %s %-6s ref %-24s sha %s\n' \
+            "$r" \
+            "$([[ "$d" == "$cur" ]] && echo 'CURRENT' || ([[ "$d" == "$(cat "$STATE_DIR/previous-release" 2>/dev/null || true)" ]] && echo 'PREV' || echo ''))" \
+            "$(meta_get "$d" REF)" "$(meta_get "$d" SHA)"
+    done < <(ls -1 "$RELEASES_DIR" 2>/dev/null | sort -r)
+
+    if [[ -f "$STATE_DIR/deploys.log" ]]; then
+        printf '\nlast deploys:\n'
+        tail -5 "$STATE_DIR/deploys.log" | sed 's/^/  /'
+    fi
+
+    if git -C "$REPO_ROOT" rev-parse --git-dir >/dev/null 2>&1; then
+        local origin_main
+        origin_main="$(git -C "$REPO_ROOT" rev-parse --short origin/main 2>/dev/null || echo '?')"
+        printf '\nrepo origin/main: %s (current release: %s)\n' \
+            "$origin_main" "$(meta_get "$cur" SHA)"
+    fi
+
+    if crontab -l 2>/dev/null | grep -qF "$CURRENT"; then
+        printf 'scheduler cron: references current\n'
+    else
+        printf 'scheduler cron: NOT found referencing %s in this user'"'"'s crontab\n' "$CURRENT"
+    fi
+}
+
+tee_deploy_log() {
+    local logfile="$STATE_DIR/console-$(date '+%Y%m%d-%H%M%S').log"
+    exec > >(tee -a "$logfile") 2>&1
+    log "full output also logged to $logfile"
+}
+
+main() {
+    case "$CMD" in
+        init)     cmd_init "$@" ;;
+        deploy)   cmd_deploy "$@" ;;
+        rollback) cmd_rollback "$@" ;;
+        status)   cmd_status "$@" ;;
+        help|-h|--help|*) usage; [[ "$CMD" == "help" || "$CMD" == "-h" || "$CMD" == "--help" ]] || exit 1 ;;
+    esac
+}
+
+main "$@"

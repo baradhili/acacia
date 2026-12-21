@@ -1,0 +1,38 @@
+# deploy.conf — production deploy settings for bin/deploy.
+#
+# Copy to ./deploy.conf (gitignored) and adjust. This file is sourced
+# by bash: quote any value containing spaces.
+
+# Required: root of the releases tree on the production server, created
+# by `bin/deploy init`. nginx serves $DEPLOY_PATH/current/public.
+DEPLOY_PATH=/var/www/acacia
+
+# Git ref to deploy — an origin branch, a tag, or a SHA.
+# The ref must exist on origin (bin/deploy refuses unpushed commits).
+DEPLOY_REF=origin/main
+
+# PHP binary used for artisan and composer inside releases. Pin it to
+# the version production's php-fpm runs (e.g. /usr/bin/php8.3) so
+# composer resolves the same platform the web server uses.
+DEPLOY_PHP_BIN=php
+
+# Composer binary (default: whatever `composer` resolves to on PATH).
+#DEPLOY_COMPOSER=composer
+
+# How many releases to keep on disk for rollback. The current and
+# previous releases are never pruned, whatever this says.
+DEPLOY_KEEP=5
+
+# Health-check base URL checked after cutover (expects /up to return
+# 200). Defaults to APP_URL from shared/.env; set to `none` to skip
+# the check entirely (test rigs).
+#DEPLOY_HEALTH_URL=https://acacia.example.com
+
+# Run `backups:run --force` in the live release before migrating
+# (1, default) or not (0). See docs/runbooks/backup-restore.md.
+DEPLOY_BACKUP=1
+
+# Optional command run after cutover, e.g. reload php-fpm. Failure is
+# non-fatal — each release is a new realpath, so opcache usually
+# refreshes on its own.
+#DEPLOY_FPM_RELOAD="sudo systemctl reload php8.3-fpm"
