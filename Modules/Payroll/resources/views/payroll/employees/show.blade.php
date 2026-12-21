@@ -131,6 +131,165 @@
         </dl>
     </div>
 
+    {{-- The payee's own report (null when no entity resolves): the tax
+         and super still owed on their behalf — their slice of the
+         entity-wide allocation (PayrollReportService) — with the pay
+         runs behind it, then their wage payments for the chosen year --}}
+    @if ($report !== null)
+        <div class="mb-8 mt-6">
+            <div class="flex items-baseline justify-between mb-4">
+                <h2 class="text-lg font-semibold text-gray-800">{{ __('payroll.reports.owed_title') }}</h2>
+                <span class="text-sm text-gray-500">{{ __('payroll.reports.as_at', ['date' => now()->format('d M Y')]) }}</span>
+            </div>
+
+            <div class="grid grid-cols-2 gap-4 mb-4">
+                <div class="bg-white rounded-lg shadow p-4">
+                    <p class="text-xs font-medium text-gray-500">{{ __('payroll.reports.owed_payg_tile') }}</p>
+                    <p class="text-xl font-bold text-gray-800">${{ number_format($report['owed']['payg'], 2) }}</p>
+                </div>
+                <div class="bg-white rounded-lg shadow p-4">
+                    <p class="text-xs font-medium text-gray-500">{{ __('payroll.reports.owed_super_tile') }}</p>
+                    <p class="text-xl font-bold text-gray-800">${{ number_format($report['owed']['super'], 2) }}</p>
+                </div>
+            </div>
+
+            {{-- The account-level facts the per-payee figures sit inside --}}
+            @foreach (['payg', 'super'] as $key)
+                @php
+                    $liability = $report['liabilities'][$key];
+                    $needsNote = $liability['missing_account'] || $liability['credit'] > 0 || $liability['unattributed'] > 0;
+                @endphp
+                @if ($needsNote)
+                    <div class="mb-4 bg-amber-50 border border-amber-200 text-amber-800 px-4 py-3 rounded-lg text-sm space-y-1">
+                        @if ($liability['missing_account'])
+                            <p>{{ __('payroll.reports.missing_account', [
+                                'account' => __('payroll.reports.account_'.$key),
+                                'code' => $liability['code'],
+                            ]) }}</p>
+                        @elseif ($liability['credit'] > 0)
+                            <p>{{ __('payroll.reports.credit_'.$key, ['amount' => '$'.number_format($liability['credit'], 2)]) }}</p>
+                        @endif
+                        @if ($liability['unattributed'] > 0)
+                            <p>{{ __('payroll.reports.unattributed', [
+                                'amount' => '$'.number_format($liability['unattributed'], 2),
+                                'account' => __('payroll.reports.account_'.$key),
+                            ]) }}</p>
+                        @endif
+                    </div>
+                @endif
+            @endforeach
+
+            <div class="bg-white rounded-lg shadow overflow-hidden">
+                <h3 class="px-4 py-3 text-sm font-semibold text-gray-800">{{ __('payroll.reports.outstanding_title') }}</h3>
+                <div class="overflow-x-auto">
+                    <table class="min-w-full divide-y divide-gray-200 text-sm">
+                        <thead class="bg-gray-50">
+                            <tr>
+                                <th class="px-4 py-3 text-left text-xs font-medium text-gray-500 uppercase">{{ __('payroll.reports.pay_day') }}</th>
+                                <th class="px-4 py-3 text-left text-xs font-medium text-gray-500 uppercase">{{ __('payroll.reports.pay_run') }}</th>
+                                <th class="px-4 py-3 text-right text-xs font-medium text-gray-500 uppercase">{{ __('payroll.reports.payg_outstanding') }}</th>
+                                <th class="px-4 py-3 text-right text-xs font-medium text-gray-500 uppercase">{{ __('payroll.reports.super_outstanding') }}</th>
+                            </tr>
+                        </thead>
+                        <tbody class="divide-y divide-gray-200">
+                            @forelse ($report['outstanding'] as $row)
+                                <tr class="hover:bg-gray-50">
+                                    <td class="px-4 py-3 text-gray-900">{{ $row['pay_date']->format('d M Y') }}</td>
+                                    <td class="px-4 py-3">
+                                        <a href="{{ route('payroll.runs.show', $row['run_id']) }}" class="text-indigo-600 hover:text-indigo-900">
+                                            {{ $row['period_start']->format('d M Y') }} – {{ $row['period_end']->format('d M Y') }}
+                                        </a>
+                                        <span class="text-gray-500"> · {{ __('payroll.reports.frequencies.'.$row['frequency']) }}</span>
+                                    </td>
+                                    <td class="px-4 py-3 text-right text-gray-900">{{ $row['payg'] > 0 ? '$'.number_format($row['payg'], 2) : '—' }}</td>
+                                    <td class="px-4 py-3 text-right text-gray-900">{{ $row['super'] > 0 ? '$'.number_format($row['super'], 2) : '—' }}</td>
+                                </tr>
+                            @empty
+                                <tr>
+                                    <td colspan="4" class="px-4 py-8 text-center text-gray-500">{{ __('payroll.reports.nothing_outstanding') }}</td>
+                                </tr>
+                            @endforelse
+                        </tbody>
+                        @if ($report['outstanding'])
+                            <tfoot class="bg-gray-50 border-t border-gray-200">
+                                <tr class="font-semibold text-gray-900">
+                                    <td class="px-4 py-3" colspan="2">{{ __('payroll.reports.total') }}</td>
+                                    <td class="px-4 py-3 text-right">${{ number_format($report['owed']['payg'], 2) }}</td>
+                                    <td class="px-4 py-3 text-right">${{ number_format($report['owed']['super'], 2) }}</td>
+                                </tr>
+                            </tfoot>
+                        @endif
+                    </table>
+                </div>
+                <p class="px-4 py-4 text-xs text-gray-500">
+                    {{ __('payroll.reports.owed_basis') }}
+                    {{ __('payroll.reports.entity_position', [
+                        'payg' => '$'.number_format($report['liabilities']['payg']['owed'], 2),
+                        'super' => '$'.number_format($report['liabilities']['super']['owed'], 2),
+                    ]) }}
+                </p>
+            </div>
+        </div>
+
+        {{-- Wage payments for the chosen financial year, by pay day --}}
+        <div class="bg-white rounded-lg shadow overflow-hidden">
+            <div class="p-6">
+                <h2 class="text-lg font-semibold text-gray-800 mb-4">{{ __('payroll.reports.payments_title') }}</h2>
+                @include('payroll.reports.fy-picker', ['report' => $report])
+            </div>
+            <div class="overflow-x-auto">
+                <table class="min-w-full divide-y divide-gray-200 text-sm">
+                    <thead class="bg-gray-50">
+                        <tr>
+                            <th class="px-4 py-3 text-left text-xs font-medium text-gray-500 uppercase">{{ __('payroll.reports.pay_day') }}</th>
+                            <th class="px-4 py-3 text-left text-xs font-medium text-gray-500 uppercase">{{ __('payroll.reports.pay_run') }}</th>
+                            <th class="px-4 py-3 text-right text-xs font-medium text-gray-500 uppercase">{{ __('payroll.reports.hours') }}</th>
+                            <th class="px-4 py-3 text-right text-xs font-medium text-gray-500 uppercase">{{ __('payroll.reports.gross') }}</th>
+                            <th class="px-4 py-3 text-right text-xs font-medium text-gray-500 uppercase">{{ __('payroll.reports.payg_withheld') }}</th>
+                            <th class="px-4 py-3 text-right text-xs font-medium text-gray-500 uppercase">{{ __('payroll.reports.super') }}</th>
+                            <th class="px-4 py-3 text-right text-xs font-medium text-gray-500 uppercase">{{ __('payroll.reports.net_paid') }}</th>
+                        </tr>
+                    </thead>
+                    <tbody class="divide-y divide-gray-200">
+                        @forelse ($report['payments'] as $payment)
+                            <tr class="hover:bg-gray-50">
+                                <td class="px-4 py-3 text-gray-900">{{ $payment['pay_date']->format('d M Y') }}</td>
+                                <td class="px-4 py-3">
+                                    <a href="{{ route('payroll.runs.show', $payment['run_id']) }}" class="text-indigo-600 hover:text-indigo-900">
+                                        {{ $payment['period_start']->format('d M Y') }} – {{ $payment['period_end']->format('d M Y') }}
+                                    </a>
+                                    <span class="text-gray-500"> · {{ __('payroll.reports.frequencies.'.$payment['frequency']) }}</span>
+                                </td>
+                                <td class="px-4 py-3 text-right text-gray-600">{{ $payment['hours'] === null ? '—' : number_format($payment['hours'], 2) }}</td>
+                                <td class="px-4 py-3 text-right text-gray-900">${{ number_format($payment['gross'], 2) }}</td>
+                                <td class="px-4 py-3 text-right text-gray-600">${{ number_format($payment['payg'], 2) }}</td>
+                                <td class="px-4 py-3 text-right text-gray-600">${{ number_format($payment['super'], 2) }}</td>
+                                <td class="px-4 py-3 text-right text-gray-900">${{ number_format($payment['net'], 2) }}</td>
+                            </tr>
+                        @empty
+                            <tr>
+                                <td colspan="7" class="px-4 py-8 text-center text-gray-500">{{ __('payroll.reports.no_payments') }}</td>
+                            </tr>
+                        @endforelse
+                    </tbody>
+                    @if ($report['payments'])
+                        <tfoot class="bg-gray-50 border-t border-gray-200">
+                            <tr class="font-semibold text-gray-900">
+                                <td class="px-4 py-3" colspan="2">{{ __('payroll.reports.total') }}</td>
+                                <td class="px-4 py-3 text-right">{{ number_format($report['totals']['hours'], 2) }}</td>
+                                <td class="px-4 py-3 text-right">${{ number_format($report['totals']['gross'], 2) }}</td>
+                                <td class="px-4 py-3 text-right">${{ number_format($report['totals']['payg'], 2) }}</td>
+                                <td class="px-4 py-3 text-right">${{ number_format($report['totals']['super'], 2) }}</td>
+                                <td class="px-4 py-3 text-right">${{ number_format($report['totals']['net'], 2) }}</td>
+                            </tr>
+                        </tfoot>
+                    @endif
+                </table>
+            </div>
+            <p class="px-4 py-4 text-xs text-gray-500">{{ __('payroll.reports.processed_only') }}</p>
+        </div>
+    @endif
+
     @if (\Route::has('skills.employees.show'))
         @include('skills::partials.payee-skills', ['employee' => $employee])
     @endif

@@ -302,4 +302,100 @@ class PayrollReportTest extends TestCase
         $this->payroll->reverse($draft);
         $this->assertSame([], $this->reports->owed($this->entity)['employees']);
     }
+
+    public function test_an_unresolvable_account_leaves_everything_owed(): void
+    {
+        $jane = $this->employee();
+        $this->pay($jane, '2026-09-15');
+
+        // The configured code moves after posting: nothing is known to
+        // be settled, so the accruals all show as owed rather than
+        // clearing silently — and the report says why.
+        config(['payroll.accounts.super_payable' => 9999]);
+
+        $owed = $this->reports->owed($this->entity);
+        $this->assertTrue($owed['liabilities']['super']['missing_account']);
+        $this->assertEquals(9999, $owed['liabilities']['super']['code']);
+        $this->assertEquals(0.0, $owed['liabilities']['super']['settled']);
+        $this->assertEquals(456.0, $owed['liabilities']['super']['owed']);
+        $this->assertEquals(456.0, $owed['employees'][$jane->id]['super']);
+
+        // PAYG's account is still where it was configured.
+        $this->assertFalse($owed['liabilities']['payg']['missing_account']);
+        $this->assertEquals(854.0, $owed['employees'][$jane->id]['payg']);
+
+        $this->actingAs($this->admin())
+            ->get(route('payroll.employees.show', $jane))
+            ->assertOk()
+            ->assertSee('The super payable account (code 9999) is not in the chart of accounts, so nothing is treated as remitted and every accrual shows as owed.');
+    }
+
+    public function test_the_payee_view_shows_owed_and_the_financial_year_payments(): void
+    {
+        $jane = $this->employee();
+        $this->pay($jane, '2026-06-15'); // FY 2025, 76h
+        $this->pay($jane, '2026-09-15', 38); // FY 2026, $1,900 gross
+
+        // Owed is as at today across every year; payments default to
+        // the current financial year.
+        $this->actingAs($this->admin())
+            ->get(route('payroll.employees.show', $jane))
+            ->assertOk()
+            ->assertSee('Tax and super still owed')
+            ->assertSee('as at 15 Oct 2026')
+            ->assertSee('$1,098.00') // PAYG still to remit: $854 + September's $244
+            ->assertSee('$665.00') // super: $437 at 11.5% + $228 at 12%
+            ->assertSee('15 Jun 2026')
+            ->assertSee('15 Sep 2026')
+            ->assertSee('$1,900.00')
+            ->assertDontSee('$3,800.00')
+            ->assertSee('FY 2026 (1 Jul 2026 – 30 Jun 2027)')
+            ->assertSee('FY 2025 (1 Jul 2025 – 30 Jun 2026)');
+
+        // The financial year is a query string.
+        $this->actingAs($this->admin())
+            ->get(route('payroll.employees.show', ['employee' => $jane, 'fy' => 2025]))
+            ->assertOk()
+            ->assertSee('$3,800.00')
+            ->assertDontSee('$1,900.00');
+
+        // A year outside the payee's history falls back to the current one.
+        $this->actingAs($this->admin())
+            ->get(route('payroll.employees.show', ['employee' => $jane, 'fy' => 1999]))
+            ->assertOk()
+            ->assertSee('$1,900.00')
+            ->assertDontSee('$3,800.00');
+
+        // A payee with nothing this year opens on the last year they
+        // were paid in, not an empty table.
+        $departed = $this->employee(['name' => 'Sam Departed', 'status' => Employee::STATUS_INACTIVE]);
+        $this->pay($departed, '2026-06-15');
+
+        $this->actingAs($this->admin())
+            ->get(route('payroll.employees.show', $departed))
+            ->assertOk()
+            ->assertSee('$3,800.00');
+
+        // A payee who has never been paid gets the empty states.
+        $this->actingAs($this->admin())
+            ->get(route('payroll.employees.show', $this->employee(['name' => 'Never Paid'])))
+            ->assertOk()
+            ->assertSee('Nothing outstanding')
+            ->assertSee('No wage payments in this financial year.');
+    }
+
+    public function test_the_payee_view_explains_an_over_remittance(): void
+    {
+        $jane = $this->employee();
+        $this->pay($jane, '2026-09-15');
+        $this->journal(2210, 320, 900.0);
+        $this->journal(5100, 2220, 20.0);
+
+        $this->actingAs($this->admin())
+            ->get(route('payroll.employees.show', $jane))
+            ->assertOk()
+            ->assertSee('The PAYG withholding account is over-remitted by $46.00 — a refund is due from the ATO.')
+            ->assertSee('$20.00 of the super payable account balance did not come from payroll accruals')
+            ->assertSee('Across all payees the entity still owes $0.00 of PAYG and $456.00 of super.');
+    }
 }

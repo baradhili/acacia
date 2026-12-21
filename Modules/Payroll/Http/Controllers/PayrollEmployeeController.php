@@ -7,6 +7,7 @@ use App\Rules\AuNumber;
 use App\Services\IfrsPosting;
 use Illuminate\Http\Request;
 use Modules\Payroll\Models\Employee;
+use Modules\Payroll\Services\PayrollReportService;
 use Modules\Payroll\Services\PayrollService;
 
 /**
@@ -39,17 +40,25 @@ class PayrollEmployeeController extends Controller
     }
 
     /**
-     * Read-only payee view: the payroll master data, then the
-     * skills and resumes panels the other modules slot in below it
-     * (guarded includes in the view — nothing cross-module here).
-     * The SG rate in force today is passed so a payee without a
-     * custom super rate shows the default payroll would apply.
+     * Read-only payee view: the payroll master data, then the payee's
+     * own report — the PAYG and super still owed on their behalf with
+     * the pay runs behind it, and their wage payments for a chosen
+     * financial year (?fy; null when no entity resolves, as on
+     * index) — then the skills and resumes panels the other modules
+     * slot in below it (guarded includes in the view — nothing
+     * cross-module here). The SG rate in force today is passed so a
+     * payee without a custom super rate shows the default payroll
+     * would apply.
      */
-    public function show(Employee $employee, PayrollService $payroll)
+    public function show(Request $request, Employee $employee, PayrollService $payroll, PayrollReportService $reports)
     {
+        $entity = IfrsPosting::resolveEntity();
+        $fy = $request->query('fy');
+
         return view('payroll.employees.show', [
             'employee' => $employee->load('user'),
             'sgRate' => $payroll->sgRate(now()),
+            'report' => $entity === null ? null : $reports->employeeReport($entity, $employee, is_numeric($fy) ? (int) $fy : null),
         ]);
     }
 
