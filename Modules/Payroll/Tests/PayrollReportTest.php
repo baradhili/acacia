@@ -398,4 +398,92 @@ class PayrollReportTest extends TestCase
             ->assertSee('$20.00 of the super payable account balance did not come from payroll accruals')
             ->assertSee('Across all payees the entity still owes $0.00 of PAYG and $456.00 of super.');
     }
+
+    public function test_the_wage_report_lists_every_payee_for_the_year(): void
+    {
+        $jane = $this->employee();
+        $sam = $this->employee(['name' => 'Sam Departed', 'hourly_rate' => 40, 'status' => Employee::STATUS_INACTIVE]);
+        $this->pay($jane, '2026-06-15');
+        $this->pay($jane, '2026-09-15');
+        $this->pay($sam, '2026-05-15');
+        // Remit the PAYG of both older runs: Sam's May $610 and Jane's
+        // June $854 — the oldest accruals, so nothing lands on September's.
+        $this->journal(2210, 320, 1464.0);
+
+        $report = $this->reports->entityReport($this->entity, null);
+
+        $this->assertSame(2026, $report['fy']);
+        $this->assertSame([2026, 2025], array_keys($report['years']));
+
+        // Sam was not paid this year but still owes super, so he stays
+        // on the report; Jane's September withholding is all that is
+        // left of PAYG.
+        $this->assertSame(['Jane Worker', 'Sam Departed'], array_map(fn ($row) => $row['employee']->name, $report['rows']));
+        [$janeRow, $samRow] = $report['rows'];
+        $this->assertEquals(854.0, $janeRow['owed']['payg']);
+        $this->assertEquals(893.0, $janeRow['owed']['super']);
+        $this->assertEquals(3800.0, $janeRow['paid']['gross']);
+        $this->assertEquals(2946.0, $janeRow['paid']['net']);
+        $this->assertEquals(0.0, $samRow['owed']['payg']);
+        $this->assertEquals(349.6, $samRow['owed']['super']);
+        $this->assertEquals(0.0, $samRow['paid']['gross']);
+
+        $this->assertEquals(854.0, $report['totals']['owed']['payg']);
+        $this->assertEquals(1242.6, $report['totals']['owed']['super']);
+        $this->assertEquals(3800.0, $report['totals']['paid']['gross']);
+
+        // Last year both were paid: Jane's June $3,800 and Sam's May $3,040.
+        $report = $this->reports->entityReport($this->entity, 2025);
+        $this->assertSame(['Jane Worker', 'Sam Departed'], array_map(fn ($row) => $row['employee']->name, $report['rows']));
+        [$janeRow, $samRow] = $report['rows'];
+        $this->assertEquals(3800.0, $janeRow['paid']['gross']);
+        $this->assertEquals(3040.0, $samRow['paid']['gross']);
+        $this->assertEquals(6840.0, $report['totals']['paid']['gross']);
+        $this->assertEquals(5376.0, $report['totals']['paid']['net']);
+        $this->assertEquals(786.6, $report['totals']['paid']['super']);
+
+        $this->actingAs($this->admin())
+            ->get(route('reports.payroll'))
+            ->assertOk()
+            ->assertSee('Wage payments')
+            ->assertSee('Jane Worker')
+            ->assertSee('Sam Departed')
+            ->assertSee('$3,800.00')
+            ->assertSee('Super to pay')
+            ->assertDontSee('$3,040.00')
+            ->assertDontSee('$6,840.00');
+
+        $this->actingAs($this->admin())
+            ->get(route('reports.payroll', ['fy' => 2025]))
+            ->assertOk()
+            ->assertSee('$3,040.00')
+            ->assertSee('$6,840.00');
+    }
+
+    public function test_the_reports_are_payroll_gated(): void
+    {
+        $jane = $this->employee();
+
+        $this->actingAs($this->staff())
+            ->get(route('payroll.employees.show', $jane))
+            ->assertForbidden();
+
+        $this->actingAs($this->staff())
+            ->get(route('reports.payroll'))
+            ->assertForbidden();
+
+        $this->actingAs($this->admin())->get(route('reports.payroll'))->assertOk();
+
+        $this->actingAs(tap(User::factory()->create(['entity_id' => $this->entity->id]))->assignRole('accountant'))
+            ->get(route('payroll.employees.show', $jane))
+            ->assertOk();
+
+        // The wage report's owed figures are ledger balances: an
+        // entity-less user is refused before any IFRS query runs.
+        // (The payee list and view carry no 'entity' middleware and
+        // lend the entity instead — the test below.)
+        $this->actingAs($this->entityLessAdmin())
+            ->get(route('reports.payroll'))
+            ->assertNotFound();
+    }
 }

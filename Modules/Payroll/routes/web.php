@@ -3,6 +3,7 @@
 use Illuminate\Support\Facades\Route;
 use Modules\Payroll\Http\Controllers\PayrollController;
 use Modules\Payroll\Http\Controllers\PayrollEmployeeController;
+use Modules\Payroll\Http\Controllers\PayrollReportController;
 use Modules\Payroll\Http\Controllers\PsiController;
 
 /*
@@ -35,6 +36,16 @@ Route::middleware(['web', 'auth', 'role:admin|accountant'])->group(function () {
     Route::resource('payroll-employees', PayrollEmployeeController::class)
         ->names('payroll.employees')
         ->parameters(['payroll-employees' => 'employee']);
+
+    // Read-side reports: the tax and super still owed on each payee's
+    // behalf, and the wages paid (the per-payee report renders on the
+    // payee view; this is the entity-wide one). 'entity' is added on
+    // top of the group's — the owed figures are ledger account
+    // balances, and an entity-less user must be refused before the
+    // IFRS queries run (the Taxation reports' precedent).
+    Route::middleware(['entity'])->group(function () {
+        Route::get('/reports/payroll', [PayrollReportController::class, 'index'])->name('reports.payroll');
+    });
 
     // PSI assessment: 80% rule, PSB results test, attribution
     Route::get('/psi', [PsiController::class, 'index'])->name('psi.index');

@@ -13,8 +13,8 @@ use Modules\Payroll\Observers\UserObserver;
  * (exposed under the top-level 'payroll' key exactly as before the
  * module existed, so PayrollService's config reads are untouched) and
  * its contributions to the shell — the sidebar Payroll entry, the
- * Employees topbar section and the PSI Assessment item under the
- * Setup dropdown.
+ * Employees topbar section, the PSI Assessment item under the Setup
+ * dropdown and the Wage Payments report under the Reports dropdown.
  */
 class PayrollServiceProvider extends ServiceProvider
 {
@@ -45,6 +45,7 @@ class PayrollServiceProvider extends ServiceProvider
         $nav->addSidebar($this->sidebarItems());
         $nav->addTopbar($this->topbarItems());
         $nav->addTopbarChild('Setup', $this->setupPsiItem());
+        $nav->addTopbarChild('Reports', $this->reportsWagesItem());
     }
 
     protected function sidebarItems(): array
@@ -69,6 +70,20 @@ class PayrollServiceProvider extends ServiceProvider
         return [
             'type' => 'link', 'label' => 'PSI Assessment', 'route' => 'psi.index',
             'active' => ['psi.*'], 'position' => 67,
+        ];
+    }
+
+    /**
+     * The wage report under the Reports dropdown. It carries the
+     * module's own gate — payroll figures stay behind admin/
+     * accountant even though the rest of the Reports menu is open
+     * to every signed-in user.
+     */
+    protected function reportsWagesItem(): array
+    {
+        return [
+            'type' => 'link', 'label' => __('payroll.reports.nav'), 'route' => 'reports.payroll',
+            'active' => ['reports.payroll'], 'roles' => ['admin', 'accountant'], 'position' => 32,
         ];
     }
 
