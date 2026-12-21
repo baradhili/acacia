@@ -421,6 +421,15 @@ Add the following to your server's crontab:
 * * * * * cd /path/to/acacia && php artisan schedule:run >> /dev/null 2>&1
 ```
 
+### Production deployment
+
+Production deploys are scripted: `bin/deploy` builds each release
+into a configurable path and flips a `current` symlink, keeping the
+previous release one command away (`bin/deploy rollback`). Copy
+`deploy.conf.example` to `deploy.conf`, set `DEPLOY_PATH`, then see
+[docs/runbooks/deploy.md](docs/runbooks/deploy.md) for first-time
+setup and routine deploys.
+
 ### Scheduled tasks
 
 | Command                 | Frequency | Purpose                                            |

@@ -7,6 +7,7 @@ Operational runbooks for the Professional Services Accounting System.
 | Runbook | Description |
 |---------|-------------|
 | [Backup & Restore](backup-restore.md) | Database and file backup procedures, disaster recovery |
+| [Deploy](deploy.md) | Releasing code with `bin/deploy` — atomic releases, rollback |
 
 ## Quick Reference
 

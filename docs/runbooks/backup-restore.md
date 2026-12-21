@@ -96,8 +96,11 @@ BACKUP_KEEP_YEARLY_YEARS=2
 The scheduler needs the usual cron entry:
 
 ```bash
-* * * * * cd /var/www/erp && php artisan schedule:run >> /dev/null 2>&1
+* * * * * cd /path/to/prod && php artisan schedule:run >> /dev/null 2>&1
 ```
+
+With `bin/deploy` the path is `$DEPLOY_PATH/current` — see
+[deploy.md](deploy.md).
 
 ## Daily operation
 

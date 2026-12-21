@@ -24,6 +24,9 @@ php artisan larascan                              # security scan — run before
 coderabbit review --agent --base main             # local AI review of the branch
 php artisan module:list                           # module status
 php artisan module:migrate Resumes                # run one module's migrations
+bin/deploy deploy                                 # atomic release to prod
+                                                  # (also: rollback, status, init —
+                                                  # docs/runbooks/deploy.md)
 ```
 
 - The husky **pre-commit** hook runs Pint via lint-staged on staged PHP

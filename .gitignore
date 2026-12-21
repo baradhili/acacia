@@ -21,6 +21,7 @@
 /storage/*.key
 /storage/pail
 /vendor
+/deploy.conf
 _ide_helper.php
 Homestead.json
 Homestead.yaml
