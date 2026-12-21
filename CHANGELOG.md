@@ -11,16 +11,15 @@ The payroll employee screens showed what each payee *would* have
 withheld and accrue — scale, TFN, super rate — but never what was
 still outstanding on their behalf, and the only record of wages paid
 was the pay-run list. The payee list (`/payroll-employees`) now
-carries a **Tax & super owed** column and a **Report** link, the payee
-view a panel with the same two figures beside this financial year's
-gross and net, and both lead to a per-payee **payroll report**
-(`/payroll-employees/{employee}/report`): the PAYG and super still to
-remit, the pay runs that make those figures up, and the payee's wage
-payments for a chosen financial year. A new **Wage Payments** report
-under Reports (`/reports/payroll`) puts every payee's financial-year
-wages — hours, gross, PAYG withheld, super, net — beside what is
-still owed on their behalf, and drills into each payee's report.
-Admin/accountant only, like the rest of payroll.
+carries a **Tax & super owed** column, and the payee view gains the
+payee's own payroll report: the PAYG and super still to remit, the
+pay runs that make those figures up, and their wage payments for a
+chosen financial year — on the view itself, not a separate report
+page. A new **Wage Payments** report under Reports (`/reports/payroll`)
+puts every payee's financial-year wages — hours, gross, PAYG
+withheld, super, net — beside what is still owed on their behalf,
+and drills into each payee's view. Admin/accountant only, like the
+rest of payroll.
 
 What "owed" means per person needed deciding, because the ledger
 cannot say it: a processed run credits PAYG withholding (2210) and
