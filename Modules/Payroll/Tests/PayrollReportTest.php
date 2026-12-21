@@ -399,6 +399,37 @@ class PayrollReportTest extends TestCase
             ->assertSee('Across all payees the entity still owes $0.00 of PAYG and $456.00 of super.');
     }
 
+    public function test_the_payee_list_and_view_carry_the_owed_figures(): void
+    {
+        $jane = $this->employee();
+        $this->pay($jane, '2026-09-15');
+
+        $this->actingAs($this->admin())
+            ->get(route('payroll.employees.index'))
+            ->assertOk()
+            ->assertSee('Tax & super owed')
+            ->assertSee('PAYG $854.00')
+            ->assertSee('Super $456.00');
+
+        $this->actingAs($this->admin())
+            ->get(route('payroll.employees.show', $jane))
+            ->assertOk()
+            ->assertSee('Tax and super still owed')
+            ->assertSee('PAYG withheld — still to remit')
+            ->assertSee('$854.00')
+            ->assertSee('$3,800.00');
+
+        // Settled in full, the row reads as owing nothing.
+        $this->journal(2210, 320, 854.0);
+        $this->journal(2220, 320, 456.0);
+
+        $this->actingAs($this->admin())
+            ->get(route('payroll.employees.index'))
+            ->assertOk()
+            ->assertSee('Tax & super owed')
+            ->assertDontSee('PAYG $854.00');
+    }
+
     public function test_the_wage_report_lists_every_payee_for_the_year(): void
     {
         $jane = $this->employee();
@@ -485,5 +516,39 @@ class PayrollReportTest extends TestCase
         $this->actingAs($this->entityLessAdmin())
             ->get(route('reports.payroll'))
             ->assertNotFound();
+    }
+
+    public function test_the_payee_list_and_view_lend_an_entity_less_user_the_first_entity(): void
+    {
+        $jane = $this->employee();
+        $this->pay($jane, '2026-09-15');
+
+        // Their routes carry no 'entity' middleware, so IfrsPosting::
+        // resolveEntity() lends the entity — the same fallback pay run
+        // processing uses — and the figures render against it.
+        $this->actingAs($this->entityLessAdmin())
+            ->get(route('payroll.employees.index'))
+            ->assertOk()
+            ->assertSee('Tax & super owed')
+            ->assertSee('PAYG $854.00');
+
+        $this->actingAs($this->entityLessAdmin())
+            ->get(route('payroll.employees.show', $jane))
+            ->assertOk()
+            ->assertSee('Tax and super still owed');
+    }
+
+    public function test_the_reports_menu_entry_follows_the_gate(): void
+    {
+        $this->actingAs($this->admin())
+            ->get(route('payroll.employees.index'))
+            ->assertOk()
+            ->assertSee('Wage Payments (Payroll)');
+
+        // Staff open other reports, but not this one.
+        $this->actingAs($this->staff())
+            ->get('/reports/balance-sheet')
+            ->assertOk()
+            ->assertDontSee('Wage Payments (Payroll)');
     }
 }

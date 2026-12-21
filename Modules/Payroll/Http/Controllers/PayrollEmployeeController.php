@@ -18,10 +18,21 @@ use Modules\Payroll\Services\PayrollService;
  */
 class PayrollEmployeeController extends Controller
 {
-    public function index()
+    /**
+     * The payee list with the tax and super still owed on each
+     * payee's behalf. Owed is a ledger balance, so the column only
+     * renders when an entity resolves — resolveEntity() lends the
+     * first entity (the pay run processing fallback), so only a
+     * fresh instance with no entities at all sees the list without
+     * it.
+     */
+    public function index(PayrollReportService $reports)
     {
+        $entity = IfrsPosting::resolveEntity();
+
         return view('payroll.employees.index', [
             'employees' => Employee::with('user')->orderBy('name')->get(),
+            'owed' => $entity === null ? null : $reports->owed($entity)['employees'],
         ]);
     }
 

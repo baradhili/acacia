@@ -33,6 +33,9 @@
                         <th class="px-4 py-3 text-left text-xs font-medium text-gray-500 uppercase">Tax</th>
                         <th class="px-4 py-3 text-left text-xs font-medium text-gray-500 uppercase">Flags</th>
                         <th class="px-4 py-3 text-left text-xs font-medium text-gray-500 uppercase">Status</th>
+                        @if ($owed !== null)
+                            <th class="px-4 py-3 text-right text-xs font-medium text-gray-500 uppercase">{{ __('payroll.reports.owed_column') }}</th>
+                        @endif
                         <th class="px-4 py-3"></th>
                     </tr>
                 </thead>
@@ -84,6 +87,22 @@
                                     {{ ucfirst($employee->status) }}
                                 </span>
                             </td>
+                            @if ($owed !== null)
+                                @php
+                                    $paygOwed = $owed[$employee->id]['payg'] ?? 0;
+                                    $superOwed = $owed[$employee->id]['super'] ?? 0;
+                                @endphp
+                                <td class="px-4 py-3 text-right">
+                                    @if ($paygOwed > 0 || $superOwed > 0)
+                                        <a href="{{ route('payroll.employees.show', $employee) }}" class="text-indigo-600 hover:text-indigo-900 hover:underline">
+                                            <span class="block">{{ __('payroll.reports.payg') }} ${{ number_format($paygOwed, 2) }}</span>
+                                            <span class="block">{{ __('payroll.reports.super') }} ${{ number_format($superOwed, 2) }}</span>
+                                        </a>
+                                    @else
+                                        <span class="text-gray-400">—</span>
+                                    @endif
+                                </td>
+                            @endif
                             <td class="px-4 py-3 text-right space-x-3">
                                 <a href="{{ route('payroll.employees.show', $employee) }}"
                                     class="text-indigo-600 hover:text-indigo-900 font-medium">View</a>
@@ -97,11 +116,14 @@
                         </tr>
                     @empty
                         <tr>
-                            <td colspan="8" class="px-4 py-8 text-center text-gray-500">No staff yet.</td>
+                            <td colspan="{{ $owed !== null ? 9 : 8 }}" class="px-4 py-8 text-center text-gray-500">No staff yet.</td>
                         </tr>
                     @endforelse
                 </tbody>
             </table>
         </div>
+        @if ($owed !== null)
+            <p class="px-4 py-4 text-xs text-gray-500">{{ __('payroll.reports.owed_note') }}</p>
+        @endif
     </div>
 @endsection
