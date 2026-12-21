@@ -415,6 +415,28 @@ class PayrollReportTest extends TestCase
             ->assertSee('No wage payments in this financial year.');
     }
 
+    public function test_a_financial_year_with_no_payments_between_paid_ones_is_offered(): void
+    {
+        $jane = $this->employee();
+        $this->pay($jane, '2024-01-15'); // FY 2023
+        $this->pay($jane, '2026-06-15'); // FY 2025 — FY 2024 has no payments
+
+        // Every year from the first pay day to the latest is offered,
+        // and an empty one reports itself, not a fallback year.
+        $report = $this->reports->employeeReport($this->entity, $jane, 2024);
+
+        $this->assertSame([2026, 2025, 2024, 2023], array_keys($report['years']));
+        $this->assertSame(2024, $report['fy']);
+        $this->assertSame([], $report['payments']);
+        $this->assertEquals(0.0, $report['totals']['gross']);
+
+        $this->actingAs($this->admin())
+            ->get(route('payroll.employees.show', ['employee' => $jane, 'fy' => 2024]))
+            ->assertOk()
+            ->assertSee('No wage payments in this financial year.')
+            ->assertDontSee('$3,800.00');
+    }
+
     public function test_the_payee_view_explains_an_over_remittance(): void
     {
         $jane = $this->employee();

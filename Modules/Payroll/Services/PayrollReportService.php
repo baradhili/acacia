@@ -338,6 +338,11 @@ class PayrollReportService
         $years = array_unique($years);
         rsort($years);
 
+        // Years with no payslip between the first and last still count
+        // as reportable: an explicit request for one shows that year's
+        // empty report instead of silently falling back to another.
+        $years = count($years) > 1 ? range(max($years), min($years)) : $years;
+
         $options = [];
         foreach ($years as $year) {
             ['start' => $start, 'end' => $end] = $this->fiscalYears->bounds($entity, $year);
