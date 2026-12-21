@@ -38,20 +38,6 @@
             "count": 1
         },
         {
-            "check": "dependencies.npm-audit",
-            "file": null,
-            "message": "concurrently >=9.2.3 \u2014 Vulnerability in concurrently",
-            "severity": "critical",
-            "count": 1
-        },
-        {
-            "check": "dependencies.npm-audit",
-            "file": null,
-            "message": "shell-quote 1.8.4 - 1.10.0 \u2014 shell-quote: `quote()` command injection via a line terminator in a token after a `{ comment }` token",
-            "severity": "critical",
-            "count": 1
-        },
-        {
             "check": "injection.host-header",
             "file": null,
             "message": "app.url is not set or points to localhost \u2014 host header injection can redirect users, set cookies, generate signed URLs, and poison password reset emails.",

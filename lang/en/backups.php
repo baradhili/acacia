@@ -52,7 +52,20 @@ return [
     'col_result' => 'Result',
     'col_duration' => 'Duration',
     'col_message' => 'Outcome',
-    'restore_is_cli' => 'The Test Restore button never touches live data. Live restores are console-only: php artisan backups:restore --file=… --force (a safety backup runs first, with rollback on failure).',
+    'restore_is_cli' => 'The Test Restore button never touches live data. Live restores run from the console — the full procedure is in the How to restore section below.',
+
+    // How to restore (the console procedure, kept on the page)
+    'restore_how_heading' => 'How to restore',
+    'restore_how_help' => 'Restores run from the console on the server. Test the archive first — the scratch restore never touches live data — and when you restore for real a fresh backup runs before anything else, with a safety copy and rollback on failure.',
+    'restore_how_test' => 'Prove the archive first (rebuilds it into a scratch database — live data is never touched):',
+    'restore_how_test_newest' => 'newest ok archive',
+    'restore_how_test_named' => 'a named archive',
+    'restore_how_test_path' => 'any zip on this filesystem (rescue download, usb stick)',
+    'restore_how_dry' => 'Dry-run the live restore (explains what it would do, changes nothing):',
+    'restore_how_live' => 'Restore for real — it asks to confirm, then takes the pre-restore backup and rebuilds the database:',
+    'restore_how_sources' => 'Sources: --file picks an archive by name from the inventory (add --disk= to choose another destination disk — with no inventory row the destination disks are searched and a found archive is registered). --path restores any zip on this filesystem, from another instance\'s backups directory for example; pointing it at a directory lists the archives under it, newest first. Uninventoried archives are warned about — their checksum has never been verified.',
+    'restore_how_after' => 'Afterwards: restart the web and queue workers, run `php artisan migrate:status`, and spot-check the books.',
+    'restore_how_runbook' => 'New-server disaster recovery and selective single-file restores are walked through in the backup & restore runbook (docs/runbooks/backup-restore.md).',
 
     // Destination outside PHP's open_basedir paths
     'basedir_warning_title' => 'A backup destination is unreachable under PHP\'s open_basedir restriction',
@@ -116,4 +129,10 @@ return [
     'test_restore_passed' => 'Restore test passed on :file — :message',
     'test_restore_failed' => 'Restore test FAILED on :file — :message',
     'settings_saved' => 'Backup schedule saved (:frequency).',
+
+    // Failure notification mails (app/Notifications/Backups) — the
+    // mail carries the actionable error and a pointer to the log,
+    // never the pasted stack trace spatie's default body carries.
+    'mail_error_line' => 'Error: :error',
+    'mail_trace_in_log' => 'The full stack trace is in the application log.',
 ];

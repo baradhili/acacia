@@ -6,6 +6,7 @@ use App\Models\BackupArchive;
 use App\Models\BackupIntegritySnapshot;
 use App\Models\BackupRestoreTest;
 use Illuminate\Support\Facades\File;
+use InvalidArgumentException;
 use PDO;
 use RuntimeException;
 use Throwable;
@@ -32,35 +33,62 @@ class RestoreTester
     public function __construct(protected DiskAccess $diskAccess) {}
 
     /**
-     * Test the given archive, or the newest ok one when null.
+     * Test the given archive, or the newest ok one when null. A path
+     * tests an ad-hoc zip straight from the filesystem (the `--path`
+     * restores): no inventory row, hence no snapshot to compare row
+     * counts against — the verdict then rests on the engine's own
+     * integrity check alone, and the recorded row carries the path.
      */
-    public function test(?BackupArchive $archive = null): BackupRestoreTest
+    public function test(?BackupArchive $archive = null, ?string $path = null): BackupRestoreTest
     {
-        $started = microtime(true);
-
-        $archive ??= BackupArchive::query()
-            ->where('status', BackupArchive::STATUS_OK)
-            ->orderByDesc('backed_up_at')
-            ->first();
-
-        if ($archive === null) {
-            return $this->record(null, null, 'failed', [], 'No backup archive is available to test.', $started);
+        if ($archive !== null && $path !== null) {
+            throw new InvalidArgumentException('Pass an archive or a path, not both.');
         }
 
-        if (! $this->diskAccess->diskIsReachable($archive->disk)) {
+        $started = microtime(true);
+
+        if ($path !== null) {
+            // The basedir string check runs before is_file so a
+            // blocked path records a clean failure instead of
+            // PHP's stat warning and a misleading "does not exist".
+            if (! $this->diskAccess->isWithinBasedir($path)) {
+                return $this->record(null, null, 'failed', [], sprintf(
+                    "The archive at %s is outside the paths PHP's open_basedir restriction allows (%s) — move it inside the allowed paths or adjust the ini.",
+                    $path,
+                    $this->diskAccess->allowedPaths(),
+                ), $started, $path);
+            }
+
+            if (! is_file($path)) {
+                return $this->record(null, null, 'failed', [], "No backup archive exists at {$path}.", $started, $path);
+            }
+        }
+
+        if ($archive === null && $path === null) {
+            $archive = BackupArchive::query()
+                ->where('status', BackupArchive::STATUS_OK)
+                ->orderByDesc('backed_up_at')
+                ->first();
+
+            if ($archive === null) {
+                return $this->record(null, null, 'failed', [], 'No backup archive is available to test.', $started);
+            }
+        }
+
+        if ($path === null && ! $this->diskAccess->diskIsReachable($archive->disk)) {
             return $this->record($archive, $archive->disk, 'failed', [], __('backups.test_restore_disk_unreachable', ['disk' => $archive->disk]), $started, $archive->name);
         }
 
         $driver = $this->sourceDriver();
 
         if (! in_array($driver, self::SCRATCH_DRIVERS, true)) {
-            return $this->record($archive, $archive->disk, 'failed', [], "Restore testing does not support the {$driver} driver's dump dialect yet.", $started, $archive->name);
+            return $this->record($archive, $archive?->disk, 'failed', [], "Restore testing does not support the {$driver} driver's dump dialect yet.", $started, $archive?->name ?? $path);
         }
 
         $checks = [];
 
         try {
-            $sql = BackupZip::withDatabaseDump($archive, fn (string $dump) => $dump);
+            $sql = BackupZip::withDatabaseDump($path ?? $archive, fn (string $dump) => $dump);
             $checks['dump_bytes'] = strlen($sql);
             $checks['scratch_driver'] = $driver;
 
@@ -76,7 +104,7 @@ class RestoreTester
                 $restoredCounts = $this->scratchTableCounts($scratch['pdo'], $driver);
                 $checks['tables_restored'] = count($restoredCounts);
 
-                $reference = BackupIntegritySnapshot::referenceFor($archive);
+                $reference = $archive !== null ? BackupIntegritySnapshot::referenceFor($archive) : null;
                 $differences = [];
 
                 if ($reference !== null) {
@@ -94,7 +122,9 @@ class RestoreTester
 
                 $passed = $checks['integrity_check'] === 'ok' && $differences === [];
                 $message = $passed
-                    ? 'Restore succeeded; integrity check clean and row counts match the snapshot.'
+                    ? ($reference !== null
+                        ? 'Restore succeeded; integrity check clean and row counts match the snapshot.'
+                        : 'Restore succeeded; integrity check clean (no snapshot reference to compare row counts against).')
                     : ($checks['integrity_check'] !== 'ok'
                         ? 'The restored database failed its integrity check.'
                         : 'Restored, but row counts differ from the snapshot taken with this backup.');
@@ -107,9 +137,9 @@ class RestoreTester
                 $scratch['dispose']();
             }
 
-            return $this->record($archive, $archive->disk, $passed ? 'passed' : 'failed', $checks, $message, $started, $archive->name);
+            return $this->record($archive, $archive?->disk, $passed ? 'passed' : 'failed', $checks, $message, $started, $archive?->name ?? $path);
         } catch (Throwable $e) {
-            return $this->record($archive, $archive->disk, 'failed', $checks, $e->getMessage(), $started, $archive->name);
+            return $this->record($archive, $archive?->disk, 'failed', $checks, $e->getMessage(), $started, $archive?->name ?? $path);
         }
     }
 

@@ -104,9 +104,13 @@ class DiskAccess
     }
 
     /**
+     * The configured destination disk names — also the only disks an
+     * ad-hoc restore may read from (see ArchiveResolver), since a row
+     * on any other disk would read as missing at the next reconcile.
+     *
      * @return list<string>
      */
-    protected function destinationDisks(): array
+    public function destinationDisks(): array
     {
         return array_values(array_filter(array_map(
             'trim',

@@ -55,12 +55,23 @@ class BackupZip
 
     /**
      * A local filesystem path for the archive: the real path on local
-     * disks, or a streamed temp copy for remote destinations.
+     * disks, or a streamed temp copy for remote destinations. A plain
+     * string is a path already on this filesystem (`--path` restores)
+     * and passes through untouched.
      *
+     * @param  BackupArchive|string  $archive  an inventoried archive, or a local zip path
      * @return array{0: string, 1: bool} the path and whether it is a temp copy the caller must delete
      */
-    public static function materialise(BackupArchive $archive): array
+    public static function materialise(BackupArchive|string $archive): array
     {
+        if (is_string($archive)) {
+            if (! is_file($archive)) {
+                throw new RuntimeException("No backup archive exists at {$archive}.");
+            }
+
+            return [$archive, false];
+        }
+
         // Driver check, not method_exists: every FilesystemAdapter has
         // a path() method, so only the local driver actually honours
         // it — anything else (s3 offsite, sftp) needs a local copy for
@@ -118,7 +129,7 @@ class BackupZip
      * @param  callable(string): TReturn  $callback
      * @return TReturn
      */
-    public static function withDatabaseDump(BackupArchive $archive, callable $callback)
+    public static function withDatabaseDump(BackupArchive|string $archive, callable $callback)
     {
         [$zipPath, $isTemp] = static::materialise($archive);
 

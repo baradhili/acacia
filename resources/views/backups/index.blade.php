@@ -134,6 +134,47 @@
         </div>
     </div>
 
+    {{-- How to restore: the console procedure lives on the page so it
+         is at hand the day it is needed. Live restores stay
+         console-only by design — these commands are the procedure. --}}
+    <div class="bg-white rounded-lg shadow p-6 max-w-5xl mb-6">
+        <h2 class="text-lg font-semibold text-gray-800 mb-1">{{ __('backups.restore_how_heading') }}</h2>
+        <p class="text-sm text-gray-500 mb-4">{{ __('backups.restore_how_help') }}</p>
+
+        <ol class="list-decimal list-inside space-y-4 text-sm text-gray-700">
+            <li>
+                <p>{{ __('backups.restore_how_test') }}</p>
+                <div class="mt-2 space-y-1">
+                    <div class="font-mono text-xs bg-gray-50 border border-gray-100 rounded-md px-3 py-2 text-gray-700 overflow-x-auto">
+                        php artisan backups:test-restore <span class="text-gray-400"># {{ __('backups.restore_how_test_newest') }}</span>
+                    </div>
+                    <div class="font-mono text-xs bg-gray-50 border border-gray-100 rounded-md px-3 py-2 text-gray-700 overflow-x-auto">
+                        php artisan backups:test-restore --file=&lt;zip&gt; <span class="text-gray-400"># {{ __('backups.restore_how_test_named') }}</span>
+                    </div>
+                    <div class="font-mono text-xs bg-gray-50 border border-gray-100 rounded-md px-3 py-2 text-gray-700 overflow-x-auto">
+                        php artisan backups:test-restore --path=/anywhere/rescue.zip <span class="text-gray-400"># {{ __('backups.restore_how_test_path') }}</span>
+                    </div>
+                </div>
+            </li>
+            <li>
+                <p>{{ __('backups.restore_how_dry') }}</p>
+                <div class="mt-2 font-mono text-xs bg-gray-50 border border-gray-100 rounded-md px-3 py-2 text-gray-700 overflow-x-auto">
+                    php artisan backups:restore --file=&lt;zip&gt;
+                </div>
+            </li>
+            <li>
+                <p>{{ __('backups.restore_how_live') }}</p>
+                <div class="mt-2 font-mono text-xs bg-gray-50 border border-gray-100 rounded-md px-3 py-2 text-gray-700 overflow-x-auto">
+                    php artisan backups:restore --file=&lt;zip&gt; --force
+                </div>
+            </li>
+        </ol>
+
+        <p class="mt-4 text-xs text-gray-500">{{ __('backups.restore_how_sources') }}</p>
+        <p class="mt-2 text-xs text-gray-500">{{ __('backups.restore_how_after') }}</p>
+        <p class="mt-1 text-xs text-gray-500">{{ __('backups.restore_how_runbook') }}</p>
+    </div>
+
     {{-- Archives --}}
     <div class="bg-white rounded-lg shadow p-6 max-w-5xl mb-6">
         <h2 class="text-lg font-semibold text-gray-800 mb-4">{{ __('backups.archives') }}</h2>
