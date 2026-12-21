@@ -5,6 +5,42 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased] — 2026-12-21
 
+### Added — deploy: atomic releases for the local prod server
+
+Releasing to production was a hand-walked checklist spread across
+`docs/deployment/index.md`, the README and the backup runbook, with no
+rollback story for code. Production runs on the same machine as the
+dev checkout but at its own path, so `bin/deploy` (new, bash, no new
+dependencies) deploys into a configurable `DEPLOY_PATH` read from
+`deploy.conf` (see `deploy.conf.example`; the file is gitignored).
+Each deploy builds a fresh release directory — no-dev vendor, built
+front-end, shared `.env`/storage/module toggles — and flips a
+`current` symlink at cutover, so the previous release stays on disk
+and `bin/deploy rollback` swaps code back in seconds. Data rollback
+remains the backup suite's job and is deliberately never attempted by
+the deployer: the cutover instead runs `backups:run --force` in the
+live release before any migration.
+
+`init` bootstraps the releases tree at `DEPLOY_PATH` (importing the
+running server's real `.env`, and its storage via `--from`), then
+prints — never executes — the nginx docroot, cron and supervisor
+changes. Deploys refuse unpushed commits, refuse to migrate when the
+pre-deploy backup fails or is already running, health-check `APP_URL`
+after cutover and auto-swap to the previous release on failure. PHP
+here is phpenv-managed, so the script resolves the real binary behind
+the shim (a PATH shim in front of phpenv's own recurses) and honours
+`PHPENV_VERSION` from the config. Runbook: `docs/runbooks/deploy.md`.
+
+Along the way, fixed the stale `/var/www/erp` cron path in the backup
+runbook, the `health:check`/`CACHE_DRIVER` references in the
+deployment guide (the real health endpoint is `/up`; the key is
+`CACHE_STORE`), and the duplicate `dashboard` route name — `/` and
+`/dashboard` both carried it, which no code path noticed until
+`route:cache` refused to serialize them; `/dashboard` now simply
+redirects to `/`.
+
+## [Unreleased] — 2026-12-21
+
 ### Added — payroll: tax and super owed per payee, and the wage reports
 
 The payroll employee screens showed what each payee *would* have

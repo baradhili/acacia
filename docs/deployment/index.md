@@ -38,7 +38,7 @@ LOG_LEVEL=error
 SESSION_DRIVER=redis
 QUEUE_CONNECTION=redis
 
-CACHE_DRIVER=redis
+CACHE_STORE=redis
 REDIS_CLIENT=phpredis
 
 MAIL_MAILER=smtp
@@ -77,9 +77,7 @@ php artisan view:cache
 ### Run Health Checks
 
 ```bash
-php artisan health:check
-# or manually verify:
-curl -I https://your-domain.com
+curl -fsS https://your-domain.com/up
 ```
 
 ### Schedule Cron Jobs
