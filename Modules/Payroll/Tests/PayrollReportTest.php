@@ -1,0 +1,305 @@
+<?php
+
+namespace Modules\Payroll\Tests;
+
+use App\Models\User;
+use App\Services\IfrsPosting;
+use App\Services\OpeningBalances;
+use Carbon\Carbon;
+use Database\Seeders\IFRSSeeder;
+use IFRS\Models\Account;
+use IFRS\Models\Entity;
+use IFRS\Models\LineItem;
+use IFRS\Transactions\JournalEntry;
+use Illuminate\Foundation\Testing\RefreshDatabase;
+use Modules\Payroll\Models\Employee;
+use Modules\Payroll\Models\PayRun;
+use Modules\Payroll\Services\PayrollReportService;
+use Modules\Payroll\Services\PayrollService;
+use Spatie\Permission\Models\Role;
+use Tests\TestCase;
+
+/**
+ * Tax and super owed, and the wage reports. Owed is the ledger's
+ * answer: the liability account's balance, allocated to payees oldest
+ * pay day first (PayrollReportService) — so these tests remit against
+ * the accounts directly, the way a BAS settlement or a bank-feed
+ * payroll liability payment does, and check what each payee is left
+ * owing. Ledger expectations build on PayrollTest's Jane: 76h × $50 =
+ * $3,800 gross, PAYG $854, super $456 at the 12% SG rate (11.5%
+ * before 1 July 2026: $437).
+ */
+class PayrollReportTest extends TestCase
+{
+    use RefreshDatabase;
+
+    protected Entity $entity;
+
+    protected PayrollService $payroll;
+
+    protected PayrollReportService $reports;
+
+    protected function setUp(): void
+    {
+        parent::setUp();
+
+        // Mid-FY 2026, after every pay day the tests use.
+        $this->travelTo(Carbon::parse('2026-10-15 09:00'));
+
+        foreach (['admin', 'accountant', 'staff', 'client'] as $role) {
+            Role::firstOrCreate(['name' => $role]);
+        }
+
+        $this->seed(IFRSSeeder::class);
+
+        $this->entity = IfrsPosting::resolveEntity();
+        $this->payroll = app(PayrollService::class);
+        $this->reports = app(PayrollReportService::class);
+    }
+
+    protected function tearDown(): void
+    {
+        $this->travelBack();
+
+        parent::tearDown();
+    }
+
+    protected function admin(): User
+    {
+        return tap(User::factory()->create(['entity_id' => $this->entity->id]))->assignRole('admin');
+    }
+
+    protected function staff(): User
+    {
+        return tap(User::factory()->create(['entity_id' => $this->entity->id]))->assignRole('staff');
+    }
+
+    /**
+     * An admin with no entity, on a fresh instance. The user observer
+     * resolves an entity for the payee it seeds and lends it onto the
+     * very model it was handed — the in-memory relation
+     * IfrsPosting::resolveEntity() sets — so the instance the factory
+     * returned would not be the entity-less user a real login is.
+     */
+    protected function entityLessAdmin(): User
+    {
+        $user = tap(User::withoutEvents(fn () => User::factory()->create(['entity_id' => null])))->assignRole('admin');
+
+        return $user->fresh();
+    }
+
+    protected function employee(array $overrides = []): Employee
+    {
+        return Employee::create(array_merge([
+            'entity_id' => $this->entity->id,
+            'name' => 'Jane Worker',
+            'tfn' => '123456782',
+            'employment_type' => Employee::TYPE_EMPLOYEE,
+            'payment_basis' => Employee::BASIS_HOURLY,
+            'hourly_rate' => 50,
+            'tax_free_threshold' => true,
+        ], $overrides));
+    }
+
+    /** A processed fortnightly run paying $employee for $hours on $payDate. */
+    protected function pay(Employee $employee, string $payDate, float $hours = 76): PayRun
+    {
+        $run = $this->payroll->createRun([
+            'frequency' => 'fortnightly',
+            'period_start' => Carbon::parse($payDate)->subDays(13)->toDateString(),
+            'period_end' => Carbon::parse($payDate)->subDay()->toDateString(),
+            'payment_date' => $payDate,
+        ]);
+
+        $this->payroll->addPayslip($run, $employee, $hours);
+        $this->payroll->process($run);
+
+        return $run->refresh();
+    }
+
+    /**
+     * Post Dr $debitCode / Cr $creditCode today. A remittance is
+     * journal(2210, 320, …) — Dr the payable / Cr bank — the shape of
+     * both a BAS settlement and a bank-feed payroll liability payment,
+     * without going through the modules these tests are not about.
+     */
+    protected function journal(int $debitCode, int $creditCode, float $amount): void
+    {
+        IfrsPosting::ensureReportingPeriod(now(), $this->entity);
+
+        $journal = new JournalEntry([
+            'transaction_date' => IfrsPosting::transactionDate(now(), $this->entity),
+            'account_id' => $this->account($debitCode)->id,
+            'credited' => false,
+            'entity_id' => $this->entity->id,
+            'currency_id' => $this->entity->currency_id,
+            'narration' => 'Test journal',
+            'reference' => 'TEST-REPORT-'.uniqid(),
+        ]);
+        $journal->addLineItem(LineItem::create([
+            'account_id' => $this->account($creditCode)->id,
+            'amount' => $amount,
+            'quantity' => 1,
+            'entity_id' => $this->entity->id,
+        ]));
+        $journal->post();
+    }
+
+    protected function account(int $code): Account
+    {
+        return Account::where('entity_id', $this->entity->id)->where('code', $code)->firstOrFail();
+    }
+
+    protected function balance(int $code): float
+    {
+        return OpeningBalances::balanceAt($this->account($code), $this->entity, now());
+    }
+
+    public function test_owed_is_the_account_balance_allocated_to_the_oldest_pay_days_first(): void
+    {
+        $jane = $this->employee();
+        // 76h × $40 = $3,040 gross, PAYG $610, super $364.80.
+        $sam = $this->employee(['name' => 'Sam Second', 'hourly_rate' => 40]);
+
+        $this->pay($jane, '2026-09-15');
+        $this->pay($sam, '2026-09-29');
+
+        // Nothing remitted: each payee owes what their run accrued, and
+        // the entity's figure is the account balance.
+        $owed = $this->reports->owed($this->entity);
+        $this->assertEquals(854.0, $owed['employees'][$jane->id]['payg']);
+        $this->assertEquals(456.0, $owed['employees'][$jane->id]['super']);
+        $this->assertEquals(610.0, $owed['employees'][$sam->id]['payg']);
+        $this->assertEquals(364.8, $owed['employees'][$sam->id]['super']);
+        $this->assertEquals(1464.0, $owed['liabilities']['payg']['owed']);
+        $this->assertEquals(1464.0, $owed['liabilities']['payg']['accrued']);
+        $this->assertEquals(0.0, $owed['liabilities']['payg']['settled']);
+        $this->assertEquals(-1464.0, $this->balance(2210));
+        $this->assertEquals(820.8, $owed['liabilities']['super']['owed']);
+        $this->assertEquals(-820.8, $this->balance(2220));
+
+        // Remitting exactly Jane's withholding — the older accrual —
+        // clears Jane and leaves Sam owing his in full: oldest first,
+        // not a pro-rata share of everyone's.
+        $this->journal(2210, 320, 854.0);
+
+        $owed = $this->reports->owed($this->entity);
+        $this->assertEquals(0.0, $owed['employees'][$jane->id]['payg']);
+        $this->assertEquals(456.0, $owed['employees'][$jane->id]['super']);
+        $this->assertEquals(610.0, $owed['employees'][$sam->id]['payg']);
+        $this->assertEquals(854.0, $owed['liabilities']['payg']['settled']);
+        $this->assertEquals(610.0, $owed['liabilities']['payg']['owed']);
+
+        // Super is another account: nothing paid, nothing changed.
+        $this->assertEquals(820.8, $owed['liabilities']['super']['owed']);
+
+        // A remittance that only partly covers Sam's run leaves the rest.
+        $this->journal(2210, 320, 100.0);
+
+        $owed = $this->reports->owed($this->entity);
+        $this->assertEquals(510.0, $owed['employees'][$sam->id]['payg']);
+        $this->assertEquals(510.0, $owed['liabilities']['payg']['owed']);
+    }
+
+    public function test_the_payee_report_lists_the_pay_runs_behind_what_is_owed(): void
+    {
+        $jane = $this->employee();
+
+        $september = $this->pay($jane, '2026-09-15');
+        $october = $this->pay($jane, '2026-10-01');
+        $this->journal(2210, 320, 900.0);
+
+        // $900 covers September's $854 in full and $46 of October's.
+        $report = $this->reports->employeeReport($this->entity, $jane, null);
+
+        $this->assertEquals(808.0, $report['owed']['payg']);
+        $this->assertEquals(912.0, $report['owed']['super']);
+        $this->assertSame(2026, $report['fy']);
+        $this->assertSame([2026], array_keys($report['years']));
+
+        // A run stays on the breakdown while either liability is
+        // unpaid on it — September's PAYG is settled, its super is not.
+        $this->assertSame([$september->id, $october->id], array_column($report['outstanding'], 'run_id'));
+        [$septemberRow, $octoberRow] = $report['outstanding'];
+        $this->assertEquals(0.0, $septemberRow['payg']);
+        $this->assertEquals(456.0, $septemberRow['super']);
+        $this->assertTrue($october->payment_date->isSameDay($octoberRow['pay_date']));
+        $this->assertEquals(808.0, $octoberRow['payg']);
+        $this->assertEquals(456.0, $octoberRow['super']);
+
+        // Both runs were paid this financial year — newest first.
+        $this->assertSame([$october->id, $september->id], array_column($report['payments'], 'run_id'));
+        $this->assertEquals(152.0, $report['totals']['hours']);
+        $this->assertEquals(7600.0, $report['totals']['gross']);
+        $this->assertEquals(1708.0, $report['totals']['payg']);
+        $this->assertEquals(912.0, $report['totals']['super']);
+        $this->assertEquals(5892.0, $report['totals']['net']);
+    }
+
+    public function test_an_over_remittance_is_a_credit_and_foreign_credit_is_not_attributed(): void
+    {
+        $jane = $this->employee();
+        $this->pay($jane, '2026-09-15');
+
+        // Credit on the PAYG account that no payslip accrued — an
+        // opening balance, a manual journal — is owed by nobody.
+        $this->journal(5100, 2210, 50.0);
+
+        $owed = $this->reports->owed($this->entity);
+        $this->assertEquals(50.0, $owed['liabilities']['payg']['unattributed']);
+        $this->assertEquals(854.0, $owed['liabilities']['payg']['owed']);
+        $this->assertEquals(854.0, $owed['employees'][$jane->id]['payg']);
+
+        // Paying $500 against $456 of super over-remits by $44.
+        $this->journal(2220, 320, 500.0);
+
+        $owed = $this->reports->owed($this->entity);
+        $this->assertEquals(44.0, $owed['liabilities']['super']['credit']);
+        $this->assertEquals(0.0, $owed['liabilities']['super']['owed']);
+        $this->assertEquals(456.0, $owed['liabilities']['super']['settled']);
+        $this->assertSame(0.0, $owed['employees'][$jane->id]['super'] ?? 0.0);
+
+        // Her withholding is then remitted in full — but the account
+        // still carries the $50 of foreign credit. Credit that lands
+        // inside the accruals cannot be told from unpaid accruals: it
+        // reads as $50 still owed on the newest pay day, the figure
+        // the balance sheet agrees with, and nothing is unattributed.
+        $this->journal(2210, 320, 854.0);
+
+        $owed = $this->reports->owed($this->entity);
+        $this->assertEquals(50.0, $owed['employees'][$jane->id]['payg']);
+        $this->assertEquals(0.0, $owed['employees'][$jane->id]['super']);
+        $this->assertEquals(50.0, $owed['liabilities']['payg']['owed']);
+        $this->assertEquals(0.0, $owed['liabilities']['payg']['unattributed']);
+        $this->assertEquals(804.0, $owed['liabilities']['payg']['settled']);
+
+        // The account cleared, the payee is off the owed list.
+        $this->journal(2210, 320, 50.0);
+
+        $this->assertSame([], $this->reports->owed($this->entity)['employees']);
+    }
+
+    public function test_only_processed_runs_count(): void
+    {
+        $jane = $this->employee();
+
+        $draft = $this->payroll->createRun([
+            'frequency' => 'fortnightly',
+            'period_start' => '2026-09-02',
+            'period_end' => '2026-09-15',
+            'payment_date' => '2026-09-15',
+        ]);
+        $this->payroll->addPayslip($draft, $jane, 76);
+
+        // A draft has posted nothing, so there is nothing to remit.
+        $this->assertSame([], $this->reports->owed($this->entity)['employees']);
+        $this->assertEquals(0.0, $this->reports->owed($this->entity)['liabilities']['payg']['accrued']);
+
+        $this->payroll->process($draft);
+        $this->assertEquals(854.0, $this->reports->owed($this->entity)['employees'][$jane->id]['payg']);
+
+        // Reversing the run mirrors the journals out, and owed follows.
+        $this->payroll->reverse($draft);
+        $this->assertSame([], $this->reports->owed($this->entity)['employees']);
+    }
+}
