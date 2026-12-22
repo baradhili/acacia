@@ -48,6 +48,17 @@ Modules/Payroll/
 
 Modules never edit shell views. From the service provider's `boot()`:
 
+- **Config** — `mergeConfigFrom(__DIR__.'/../config/config.php', '<key>')`
+  **plus** a matching
+  `$this->publishes([__DIR__.'/../config/config.php' => config_path('<key>.php')], 'config')`.
+  Both are required: `mergeConfigFrom` is a no-op once the
+  configuration is cached, so production's `config:cache` only sees
+  module config that has been published into `config/` first — deploys
+  run `module:publish-config <Module>` per module before caching, and
+  the published name must be the merge key (Taxation publishes
+  `ato_tax_report.php`, not `taxation.php`). A module with config but
+  no `publishes()` reads as nulls under a warm cache.
+
 - **Nav** — `App\Support\Nav`: `addSidebar(items)`, `addTopbar(items)` and
   `addTopbarChild('DropdownLabel', $item)` to slot one item into another
   module's — or the core's — dropdown (the child's active-route patterns

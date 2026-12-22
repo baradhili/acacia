@@ -22,6 +22,12 @@ class TaxationServiceProvider extends ServiceProvider
     {
         $this->mergeConfigFrom(__DIR__.'/../config/config.php', 'ato_tax_report');
 
+        // mergeConfigFrom is skipped when the config is cached, so the
+        // same file must be publishable into config/ for `config:cache`
+        // to capture it (deploys run module:publish-config first). The
+        // published name is the merge key, not the module name.
+        $this->publishes([__DIR__.'/../config/config.php' => config_path('ato_tax_report.php')], 'config');
+
         $this->loadRoutesFrom(__DIR__.'/../routes/web.php');
 
         // Views resolve by their module names ('taxation.bas',

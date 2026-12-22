@@ -18,6 +18,11 @@ class ResumesServiceProvider extends ServiceProvider
     {
         $this->mergeConfigFrom(__DIR__.'/../config/config.php', 'resumes');
 
+        // mergeConfigFrom is skipped when the config is cached, so the
+        // same file must be publishable into config/ for `config:cache`
+        // to capture it (deploys run module:publish-config first).
+        $this->publishes([__DIR__.'/../config/config.php' => config_path('resumes.php')], 'config');
+
         $this->loadMigrationsFrom(__DIR__.'/../database/migrations');
 
         $this->loadRoutesFrom(__DIR__.'/../routes/web.php');

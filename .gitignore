@@ -22,6 +22,11 @@
 /storage/pail
 /vendor
 /deploy.conf
+# Module configs published for cache building (deploys generate these
+# per release; in the dev tree they would shadow the module's own file)
+/config/payroll.php
+/config/resumes.php
+/config/ato_tax_report.php
 _ide_helper.php
 Homestead.json
 Homestead.yaml

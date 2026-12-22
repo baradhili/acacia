@@ -3,6 +3,56 @@
 All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [Unreleased] — 2026-12-22
+
+### Fixed — deploy: the config cache dropped module config, and the shared .env was unreadable by php-fpm
+
+Both surfaced on the first production takeover. `mergeConfigFrom` —
+how Payroll, Resumes and Taxation load their config — is a documented
+no-op once the configuration is cached, so the takeover's `config:cache`
+silently stripped every module config from prod: the new wage reports
+showed blank account codes ("not in the chart of accounts"), pay-run
+posting codes were null, and the BAS label→account mappings were gone.
+Dev never saw it because dev runs uncached. The three providers now
+also declare `publishes()` (to the merge key — Taxation publishes
+`ato_tax_report.php`), deploys run `module:publish-config` per enabled
+module before `config:cache` (bare `module:publish-config`/`-migrate`
+prompt for a module and die non-interactively under nwidart v13, so
+the script iterates the enabled modules itself), and rollbacks run
+`config:clear` instead of rebuilding — an old release predating
+`publishes()` can't publish, and an uncached config never drops module
+keys. docs/modules.md now states the two-part config contract.
+
+Then `config:clear` on prod 500'd with `MissingAppKeyException`: the
+takeover had installed `shared/.env` as 0600 `bret:bret`, which php-fpm
+(`www-data`) cannot read — the cached config had masked it by baking
+the key into a world-readable file. init/takeover now install the env
+640 with the web group where possible (world-readable fallback, matching
+the pre-takeover tree's 0744), and the runbook documents the symptom.
+
+## [Unreleased] — 2026-12-22
+
+### Added — deploy: `bin/deploy takeover` for converting prod in place
+
+`init` only builds into a fresh `DEPLOY_PATH`, which forced an nginx
+docroot edit when production already lives at a referenced path.
+`takeover` converts the running tree at `DEPLOY_PATH` into the
+releases structure **in place**: it builds the whole tree into a
+`<path>.deploy-staging` sibling while the old tree keeps serving,
+takes the safety backup from the staging release, then in one
+maintenance window puts the old tree down, runs a final storage
+catch-up rsync, migrates, renames the old tree to
+`<path>.legacy-<ts>`, moves the new structure into place and brings
+the app back up. The nginx docroot keeps working unchanged via a
+`public -> current/public` symlink; a failed health check reverts the
+swap. The old tree stays for a two-move revert and is decommissioned
+by hand later. To make the rename safe, releases now link their
+shared state (`.env`, `storage`, module statuses, `current` itself)
+with relative targets, so a deploy root can be moved wholesale.
+Also: init's populated-path error now points at `takeover`, and the
+executable bit on `bin/deploy` was restored (`core.fileMode=false`
+in the dev clone had silently dropped it from the merge).
+
 ## [Unreleased] — 2026-12-21
 
 ### Added — deploy: atomic releases for the local prod server
@@ -36,8 +86,9 @@ runbook, the `health:check`/`CACHE_DRIVER` references in the
 deployment guide (the real health endpoint is `/up`; the key is
 `CACHE_STORE`), and the duplicate `dashboard` route name — `/` and
 `/dashboard` both carried it, which no code path noticed until
-`route:cache` refused to serialize them; `/dashboard` now simply
-redirects to `/`.
+`route:cache` refused to serialize them; the alias route is now
+unnamed (an initial fix made it a redirect, which broke every test
+and link hitting `/dashboard` directly — caught by the full suite).
 
 ## [Unreleased] — 2026-12-21
 

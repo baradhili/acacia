@@ -25,9 +25,56 @@ Releases carry no `.git`, no `node_modules` (only the built
 shared because the committed copy reflects the dev tree's toggles — a
 deploy must not silently re-enable or disable prod modules.
 
-## First-time setup (`init`)
+## First-time setup
 
-Run once per server, from the dev checkout:
+Two paths in, depending on whether production keeps its directory:
+
+- **`takeover`** — convert the existing, running tree at `DEPLOY_PATH`
+  **in place** (the usual case: prod already lives at a path everything
+  references). No nginx change: the docroot
+  (`$DEPLOY_PATH/public`) becomes a symlink to `current/public`.
+- **`init`** — build into a **fresh** `DEPLOY_PATH` and repoint the
+  web server once, by hand.
+
+### Taking over the existing path (`takeover`)
+
+```bash
+cp deploy.conf.example deploy.conf   # DEPLOY_PATH = the live prod root
+bin/deploy takeover
+```
+
+With `DEPLOY_PATH=/var/www/erp`, the sequence is:
+
+1. **Staging build** (no downtime — the old tree keeps serving): the
+   whole releases structure is built at `/var/www/erp.deploy-staging`
+   — `.env` and `storage/` copied out of the live tree, first release
+   built, safety `backups:run --force` taken from the staging release
+   (same `.env`, same database — aborts before touching the live tree
+   if it fails).
+2. **Swap** (short maintenance window; the 503 page shows): old tree
+   `artisan down` → final storage catch-up rsync → migrate +
+   `module:migrate` → `erp` moved aside to `erp.legacy-<ts>` → staging
+   moved into place → `public` symlink created → caches rebuilt in the
+   final location (the staging build baked staging paths into the
+   cached config) → `artisan up` → health check. A failed health check
+   auto-reverts the swap (the database is not reverted —
+   `backups:restore` if needed).
+
+Stop old-tree queue workers and the scheduler **before** confirming
+the swap if jobs can write files — maintenance mode stops the web and
+pauses workers between jobs, but does not drain one already running,
+and a file it commits after the catch-up rsync stays behind in the
+legacy tree.
+3. **Finish by hand** (printed at the end): repoint the scheduler cron
+   at `$DEPLOY_PATH/current`, retarget + restart any supervised queue
+   workers. nginx is untouched.
+
+Revert is always the two moves back (`mv` the new tree aside, `mv
+erp.legacy-<ts> erp`). Decommission the legacy tree once things have
+settled. Releases use relative shared links, so the deploy root can be
+moved wholesale — that's what makes the swap safe.
+
+### Building into a fresh path (`init`)
 
 ```bash
 cp deploy.conf.example deploy.conf   # then edit DEPLOY_PATH etc.
@@ -59,11 +106,12 @@ bin/deploy init --env-from=/path/to/prod/.env [--from=/path/to/old/prod/root]
   4. web-user write access to `shared/storage` if php-fpm runs as a
      different user — the same `setfacl` pattern as the backup runbook
 
-### Adopting a running server (`--from`)
+### Adopting a running server into a fresh path (`init --from`)
 
-`init --from` copies the old root's storage while the old server may
-still be serving — anything uploaded after the copy lands only in the
-old tree and would vanish at cutover. Adopt in this order:
+Prefer `takeover` for keeping the path; this section applies when
+building into a *new* `DEPLOY_PATH` while the old root keeps serving —
+anything uploaded after the copy lands only in the old tree and would
+vanish at cutover. Adopt in this order:
 
 1. `bin/deploy init --env-from=... --from=/path/to/old/root` (bulk
    copy; the old server keeps serving)
@@ -159,6 +207,30 @@ point `DEPLOY_PHP_BIN` at the version prod's php-fpm runs.
 
 ## Troubleshooting
 
+- **500 with `MissingAppKeyException` after `config:clear`:** php-fpm's
+  user cannot read `shared/.env`. It must be readable by the web user
+  (`chgrp www-data shared/.env && chmod 640 shared/.env`); init and
+  takeover install it that way (640 + web group, falling back to
+  world-readable when the group can't be set). A cached config masks
+  the problem because the key is baked into the cache file — it
+  surfaces the moment the cache is cleared.
+- **Module config reads null on prod (blank account codes, BAS label
+  mappings gone):** the config cache was built without publishing
+  module configs first. `mergeConfigFrom` is skipped under a warm
+  cache, so deploys publish each enabled module's config into `config/`
+  before `config:cache` (the providers declare `publishes()` — see
+  docs/modules.md). `php artisan config:clear` is the immediate
+  mitigation; never hand-run `config:cache` on a release without
+  running `module:publish-config <Module>` first. Rollbacks
+  deliberately run `config:clear` instead of rebuilding, so an old
+  release predating `publishes()` still boots correctly.
+- **`Class "Modules\…\Providers\…ServiceProvider" not found` during
+  `composer install`, with "Plugins have been disabled automatically as
+  you are running as root":** the takeover/deploy was run with sudo.
+  Composer disables all plugins for root, so the wikimedia merge
+  plugin never merges the module autoload. Remove the leftover staging
+  tree (`<path>.deploy-staging` — it only ever holds copies), and
+  rerun as the normal user. The script now refuses to start as root.
 - **Stuck in maintenance mode** after a failed deploy: the 503 page is
   served from `storage/framework/down` (shared storage). `cd
   $DEPLOY_PATH/current && php artisan up`, or `bin/deploy rollback`.
