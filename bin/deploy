@@ -651,12 +651,17 @@ $DEPLOY_PATH/public is now a symlink to current/public. Finish by hand:
  2. queue workers, if supervised — retarget the command at
     $CURRENT/artisan and restart the group.
 
- 3. revert, if ever needed, is just the two moves back:
+ 3. storage write access — the shared-storage copies were made as this
+    script's user; if php-fpm runs as another user (e.g. www-data),
+    re-apply the ACL pattern from docs/runbooks/backup-restore.md to
+    $DEPLOY_PATH/shared/storage so web writes work again.
+
+ 4. revert, if ever needed, is just the two moves back:
         mv $DEPLOY_PATH <somewhere> && mv $1 $DEPLOY_PATH
     the database is NOT reverted — that stays with backups:restore
     (docs/runbooks/backup-restore.md).
 
- 4. decommission $1 once the new tree has settled.
+ 5. decommission $1 once the new tree has settled.
 EOF
 }
 
