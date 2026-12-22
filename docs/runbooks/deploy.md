@@ -207,6 +207,23 @@ point `DEPLOY_PHP_BIN` at the version prod's php-fpm runs.
 
 ## Troubleshooting
 
+- **500 with `MissingAppKeyException` after `config:clear`:** php-fpm's
+  user cannot read `shared/.env`. It must be readable by the web user
+  (`chgrp www-data shared/.env && chmod 640 shared/.env`); init and
+  takeover install it that way (640 + web group, falling back to
+  world-readable when the group can't be set). A cached config masks
+  the problem because the key is baked into the cache file — it
+  surfaces the moment the cache is cleared.
+- **Module config reads null on prod (blank account codes, BAS label
+  mappings gone):** the config cache was built without publishing
+  module configs first. `mergeConfigFrom` is skipped under a warm
+  cache, so deploys publish each enabled module's config into `config/`
+  before `config:cache` (the providers declare `publishes()` — see
+  docs/modules.md). `php artisan config:clear` is the immediate
+  mitigation; never hand-run `config:cache` on a release without
+  running `module:publish-config <Module>` first. Rollbacks
+  deliberately run `config:clear` instead of rebuilding, so an old
+  release predating `publishes()` still boots correctly.
 - **`Class "Modules\…\Providers\…ServiceProvider" not found` during
   `composer install`, with "Plugins have been disabled automatically as
   you are running as root":** the takeover/deploy was run with sudo.

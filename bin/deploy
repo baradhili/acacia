@@ -159,6 +159,19 @@ load_conf() {
 
 require_command() { command -v "$1" >/dev/null 2>&1 || die "required command not found: $1"; }
 
+# Install the production .env so the web server's user can read it.
+# 640 + web group is the tight form; when the group cannot be set (the
+# deploying user isn't a member), fall back to world-readable — matching
+# the 0744 the pre-takeover tree shipped with — because php-fpm must
+# read the file on every request once the config cache is cleared.
+install_env() { # src dst
+    install -m 640 "$1" "$2"
+    if ! chgrp www-data "$2" 2>/dev/null; then
+        chmod 644 "$2"
+        warn "could not set group www-data on $2 — fell back to world-readable (php-fpm must read it)"
+    fi
+}
+
 # Resolve DEPLOY_PHP_BIN to the real binary behind any version-manager
 # shim (phpenv et al). A PATH shim ahead of phpenv's own shims would
 # recurse — phpenv re-dispatches through `php` on PATH — so the shim we
@@ -364,22 +377,51 @@ run_backup_in() { # dir
     return 0
 }
 
+enabled_modules() { # dir — from prod's own toggles in the shared statuses
+    php -r '$s = json_decode(file_get_contents($argv[1]), true) ?: [];
+        foreach ($s as $module => $enabled) { if ($enabled) echo $module, "\n"; }' \
+        "$1/modules_statuses.json"
+}
+
+# Bare `module:migrate`/`module:publish-config` prompt for a module
+# selection and die non-interactively (nwidart v13) — act per enabled
+# module by name instead.
+module_foreach() { # dir artisan-args...
+    local dir="$1"; shift
+    local m
+    while IFS= read -r m; do
+        [[ -d "$dir/Modules/$m" ]] || continue
+        artisan "$dir" "$@" "$m"
+    done < <(enabled_modules "$dir")
+}
+
 migrate_and_warm() { # dir
     STEP="migrate (core)"
     artisan "$1" migrate --force
     STEP="migrate (modules)"
-    # Bare `module:migrate` prompts for a module selection and dies
-    # non-interactively (nwidart v13) — migrate each enabled module by
-    # name instead, using prod's own toggles from the shared statuses.
-    local m
-    while IFS= read -r m; do
-        [[ -d "$1/Modules/$m" ]] || continue
-        artisan "$1" module:migrate "$m" --force
-    done < <(php -r '$s = json_decode(file_get_contents($argv[1]), true) ?: [];
-        foreach ($s as $module => $enabled) { if ($enabled) echo $module, "\n"; }' \
-        "$1/modules_statuses.json")
+    module_foreach "$1" module:migrate --force
+    warm_caches "$1"
+}
+
+# Module configs are merged via mergeConfigFrom, which Laravel skips
+# entirely when the configuration is cached — without publishing
+# them into config/ first, every config('payroll.*'|'resumes.*'|
+# 'ato_tax_report.*') read comes back null under a warm cache.
+warm_caches() { # dir
+    STEP="publish module configs (so config:cache captures them)"
+    module_foreach "$1" module:publish-config
     STEP="warm caches (config, routes, views)"
     artisan "$1" config:cache
+    artisan "$1" route:cache
+    artisan "$1" view:cache
+}
+
+# Rollback warms differently: a release older than the publishes()
+# registrations cannot publish its module config, and rebuilding the
+# cache then would silently drop it again. Clearing leaves config to
+# load at runtime, where mergeConfigFrom always applies.
+rewarm_for_rollback() { # dir
+    artisan "$1" config:clear
     artisan "$1" route:cache
     artisan "$1" view:cache
 }
@@ -456,7 +498,7 @@ cmd_init() {
         if [[ -z "$ENV_FROM" || ! -f "$ENV_FROM" ]]; then
             die "provide --env-from=/path/to/prod/.env (the running server's real .env — never a dev one), or place $SHARED_DIR/.env yourself and rerun"
         fi
-        install -m 600 "$ENV_FROM" "$SHARED_DIR/.env"
+        install_env "$ENV_FROM" "$SHARED_DIR/.env"
         ok "imported .env from $ENV_FROM (contents never read)"
     fi
 
@@ -580,7 +622,7 @@ cmd_takeover() {
     tee_deploy_log
 
     STEP="copy shared state (.env, storage, module statuses)"
-    install -m 600 "$DEPLOY_PATH/.env" "$SHARED_DIR/.env"
+    install_env "$DEPLOY_PATH/.env" "$SHARED_DIR/.env"
     rsync -a "$DEPLOY_PATH/storage/" "$SHARED_DIR/storage/"
     if [[ -f "$DEPLOY_PATH/modules_statuses.json" ]]; then
         cp "$DEPLOY_PATH/modules_statuses.json" "$SHARED_DIR/modules_statuses.json"
@@ -629,9 +671,7 @@ cmd_takeover() {
     # The staging build cached config/routes/views with staging paths
     # baked in (config serialises absolute filesystem roots) — rebuild
     # them now that the tree lives at its final path.
-    artisan "$CURRENT" config:cache
-    artisan "$CURRENT" route:cache
-    artisan "$CURRENT" view:cache
+    warm_caches "$CURRENT"
     STEP="maintenance mode off (new tree)"
     artisan "$CURRENT" up || true
 
@@ -757,7 +797,7 @@ EOF
         if [[ -n "$prev" && -d "$prev" ]]; then
             flip_current "$prev"
             printf '%s\n' "$new" > "$STATE_DIR/previous-release"
-            artisan "$CURRENT" config:cache && artisan "$CURRENT" route:cache && artisan "$CURRENT" view:cache || true
+            rewarm_for_rollback "$CURRENT" || true
             artisan "$CURRENT" up || true
             artisan "$CURRENT" queue:restart || true
             health_check "$(app_url)" || warn "previous release is failing the health check too — check storage/logs; data-side recovery: backups:restore (docs/runbooks/backup-restore.md)"
@@ -811,7 +851,7 @@ cmd_rollback() {
     flip_current "$target"
     printf '%s\n' "$cur" > "$STATE_DIR/previous-release" # rolling back again re-advances
     STEP="rewarm caches"
-    artisan "$CURRENT" config:cache && artisan "$CURRENT" route:cache && artisan "$CURRENT" view:cache
+    rewarm_for_rollback "$CURRENT"
     STEP="maintenance mode off"
     artisan "$CURRENT" up
     artisan "$CURRENT" queue:restart || true
