@@ -207,6 +207,13 @@ point `DEPLOY_PHP_BIN` at the version prod's php-fpm runs.
 
 ## Troubleshooting
 
+- **`Class "Modules\…\Providers\…ServiceProvider" not found` during
+  `composer install`, with "Plugins have been disabled automatically as
+  you are running as root":** the takeover/deploy was run with sudo.
+  Composer disables all plugins for root, so the wikimedia merge
+  plugin never merges the module autoload. Remove the leftover staging
+  tree (`<path>.deploy-staging` — it only ever holds copies), and
+  rerun as the normal user. The script now refuses to start as root.
 - **Stuck in maintenance mode** after a failed deploy: the 503 page is
   served from `storage/framework/down` (shared storage). `cd
   $DEPLOY_PATH/current && php artisan up`, or `bin/deploy rollback`.

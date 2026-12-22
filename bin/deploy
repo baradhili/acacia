@@ -24,6 +24,16 @@
 
 set -Eeuo pipefail
 
+# Composer disables all plugins when run as root — which silently drops
+# the wikimedia merge plugin (module autoload dies with "Class
+# Modules\…\…ServiceProvider not found" at package:discover) — and the
+# build leaves root-owned releases behind. Nothing here needs root:
+# nginx/cron/supervisor changes are printed, never executed.
+if [[ ${EUID:-$(id -u)} -eq 0 ]]; then
+    printf '[fail] do not run bin/deploy as root — run it as the deploy user; see docs/runbooks/deploy.md (Troubleshooting)\n' >&2
+    exit 1
+fi
+
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 STEP="startup"
 PHP_SHIM_DIR=""
