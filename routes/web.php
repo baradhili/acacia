@@ -41,9 +41,11 @@ Route::get('/', [DashboardController::class, 'index'])
     ->middleware(['auth', 'verified'])
     ->name('dashboard');
 
-// Alias for the dashboard root; unnamed — two routes sharing the name
-// break `route:cache`, which production deploys rely on.
-Route::redirect('/dashboard', '/');
+// Alias for the dashboard root, kept for existing links; deliberately
+// unnamed — two routes sharing the name break `route:cache`, which
+// production deploys rely on.
+Route::get('/dashboard', [DashboardController::class, 'index'])
+    ->middleware(['auth', 'verified']);
 
 // Authenticated routes
 Route::middleware('auth')->group(function () {
