@@ -25,9 +25,56 @@ Releases carry no `.git`, no `node_modules` (only the built
 shared because the committed copy reflects the dev tree's toggles — a
 deploy must not silently re-enable or disable prod modules.
 
-## First-time setup (`init`)
+## First-time setup
 
-Run once per server, from the dev checkout:
+Two paths in, depending on whether production keeps its directory:
+
+- **`takeover`** — convert the existing, running tree at `DEPLOY_PATH`
+  **in place** (the usual case: prod already lives at a path everything
+  references). No nginx change: the docroot
+  (`$DEPLOY_PATH/public`) becomes a symlink to `current/public`.
+- **`init`** — build into a **fresh** `DEPLOY_PATH` and repoint the
+  web server once, by hand.
+
+### Taking over the existing path (`takeover`)
+
+```bash
+cp deploy.conf.example deploy.conf   # DEPLOY_PATH = the live prod root
+bin/deploy takeover
+```
+
+With `DEPLOY_PATH=/var/www/erp`, the sequence is:
+
+1. **Staging build** (no downtime — the old tree keeps serving): the
+   whole releases structure is built at `/var/www/erp.deploy-staging`
+   — `.env` and `storage/` copied out of the live tree, first release
+   built, safety `backups:run --force` taken from the staging release
+   (same `.env`, same database — aborts before touching the live tree
+   if it fails).
+2. **Swap** (short maintenance window; the 503 page shows): old tree
+   `artisan down` → final storage catch-up rsync → migrate +
+   `module:migrate` → `erp` moved aside to `erp.legacy-<ts>` → staging
+   moved into place → `public` symlink created → caches rebuilt in the
+   final location (the staging build baked staging paths into the
+   cached config) → `artisan up` → health check. A failed health check
+   auto-reverts the swap (the database is not reverted —
+   `backups:restore` if needed).
+
+Stop old-tree queue workers and the scheduler **before** confirming
+the swap if jobs can write files — maintenance mode stops the web and
+pauses workers between jobs, but does not drain one already running,
+and a file it commits after the catch-up rsync stays behind in the
+legacy tree.
+3. **Finish by hand** (printed at the end): repoint the scheduler cron
+   at `$DEPLOY_PATH/current`, retarget + restart any supervised queue
+   workers. nginx is untouched.
+
+Revert is always the two moves back (`mv` the new tree aside, `mv
+erp.legacy-<ts> erp`). Decommission the legacy tree once things have
+settled. Releases use relative shared links, so the deploy root can be
+moved wholesale — that's what makes the swap safe.
+
+### Building into a fresh path (`init`)
 
 ```bash
 cp deploy.conf.example deploy.conf   # then edit DEPLOY_PATH etc.
@@ -59,11 +106,12 @@ bin/deploy init --env-from=/path/to/prod/.env [--from=/path/to/old/prod/root]
   4. web-user write access to `shared/storage` if php-fpm runs as a
      different user — the same `setfacl` pattern as the backup runbook
 
-### Adopting a running server (`--from`)
+### Adopting a running server into a fresh path (`init --from`)
 
-`init --from` copies the old root's storage while the old server may
-still be serving — anything uploaded after the copy lands only in the
-old tree and would vanish at cutover. Adopt in this order:
+Prefer `takeover` for keeping the path; this section applies when
+building into a *new* `DEPLOY_PATH` while the old root keeps serving —
+anything uploaded after the copy lands only in the old tree and would
+vanish at cutover. Adopt in this order:
 
 1. `bin/deploy init --env-from=... --from=/path/to/old/root` (bulk
    copy; the old server keeps serving)

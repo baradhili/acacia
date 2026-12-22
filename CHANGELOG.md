@@ -3,6 +3,29 @@
 All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [Unreleased] — 2026-12-22
+
+### Added — deploy: `bin/deploy takeover` for converting prod in place
+
+`init` only builds into a fresh `DEPLOY_PATH`, which forced an nginx
+docroot edit when production already lives at a referenced path.
+`takeover` converts the running tree at `DEPLOY_PATH` into the
+releases structure **in place**: it builds the whole tree into a
+`<path>.deploy-staging` sibling while the old tree keeps serving,
+takes the safety backup from the staging release, then in one
+maintenance window puts the old tree down, runs a final storage
+catch-up rsync, migrates, renames the old tree to
+`<path>.legacy-<ts>`, moves the new structure into place and brings
+the app back up. The nginx docroot keeps working unchanged via a
+`public -> current/public` symlink; a failed health check reverts the
+swap. The old tree stays for a two-move revert and is decommissioned
+by hand later. To make the rename safe, releases now link their
+shared state (`.env`, `storage`, module statuses, `current` itself)
+with relative targets, so a deploy root can be moved wholesale.
+Also: init's populated-path error now points at `takeover`, and the
+executable bit on `bin/deploy` was restored (`core.fileMode=false`
+in the dev clone had silently dropped it from the merge).
+
 ## [Unreleased] — 2026-12-21
 
 ### Added — deploy: atomic releases for the local prod server
