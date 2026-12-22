@@ -428,6 +428,10 @@ cmd_init() {
     load_conf
     require_command rsync
 
+    if [[ ! -w "$(dirname "$DEPLOY_PATH")" ]]; then
+        die "no write access to $(dirname "$DEPLOY_PATH") (init creates DEPLOY_PATH there) — grant it, e.g.: sudo setfacl -m u:$USER:rwx $(dirname "$DEPLOY_PATH")"
+    fi
+
     if [[ -e "$DEPLOY_PATH" ]] && [[ -n "$(ls -A "$DEPLOY_PATH" 2>/dev/null)" ]]; then
         # A tree init created but never finished (no `current`) can be
         # resumed — deleting imported prod state to retry is worse.
@@ -551,6 +555,14 @@ cmd_takeover() {
     done
     load_conf
     require_command rsync
+
+    # The swap needs write access on DEPLOY_PATH's parent (create the
+    # staging sibling, rename the old tree, move staging into place).
+    # /var/www commonly carries an ACL with group::r-x, which silently
+    # overrides the rwx the group bits appear to grant.
+    if [[ ! -w "$(dirname "$DEPLOY_PATH")" ]]; then
+        die "no write access to $(dirname "$DEPLOY_PATH") (needed for the staging dir and the swap) — grant it, e.g.: sudo setfacl -m u:$USER:rwx $(dirname "$DEPLOY_PATH")"
+    fi
 
     [[ -f "$DEPLOY_PATH/artisan" ]] \
         || die "takeover expects the live app at DEPLOY_PATH=$DEPLOY_PATH (no artisan found there) — for a fresh, empty path use \`bin/deploy init\`"
