@@ -122,6 +122,63 @@ class CreateInvoiceFromTimeEntriesTest extends TestCase
         }
     }
 
+    public function test_invoice_screen_shows_source_time_entries(): void
+    {
+        $entryA = $this->makeEntry(['entry_date' => '2026-08-14', 'description' => 'Contract review']);
+        $entryB = $this->makeEntry(['description' => 'Call with counsel']);
+
+        $this->actingAs($this->user)
+            ->post(route('invoices.create-from-time-entries.store'), [
+                'time_entry_ids' => [$entryA->id, $entryB->id],
+                'issue_date' => now()->toDateString(),
+                'due_date' => now()->addDays(30)->toDateString(),
+            ]);
+
+        $invoice = Invoice::where('client_id', $this->client->id)->first();
+        $this->assertNotNull($invoice);
+
+        // The panel renders collapsed (Alpine toggles visibility
+        // client-side), but its rows are in the HTML. Entry dates, the
+        // per-entry links and the hours total appear nowhere else on the
+        // invoice screen — the items table folds them into line rows.
+        $response = $this->actingAs($this->user)
+            ->get(route('invoices.show', $invoice));
+
+        $response->assertOk()
+            ->assertSee('Source Time Entries')
+            ->assertSee('Show source time entries')
+            ->assertSee('Contract review')
+            ->assertSee('Call with counsel')
+            ->assertSee(route('time-entries.show', $entryA))
+            ->assertSee(route('time-entries.show', $entryB))
+            ->assertSee('14 Aug 2026')
+            ->assertSee('16.00 hours');
+    }
+
+    public function test_invoice_screen_hides_source_panel_for_manual_invoice(): void
+    {
+        $this->actingAs($this->user)
+            ->post(route('invoices.store'), [
+                'client_id' => $this->client->id,
+                'issue_date' => now()->toDateString(),
+                'due_date' => now()->addDays(30)->toDateString(),
+                'items' => [
+                    ['description' => 'Fixed fee engagement', 'quantity' => 1, 'unit_price' => 500],
+                ],
+            ]);
+
+        $invoice = Invoice::where('client_id', $this->client->id)->first();
+        $this->assertNotNull($invoice);
+
+        $response = $this->actingAs($this->user)
+            ->get(route('invoices.show', $invoice));
+
+        $response->assertOk()
+            ->assertSee('Fixed fee engagement')
+            ->assertDontSee('Source Time Entries')
+            ->assertDontSee('Show source time entries');
+    }
+
     public function test_creates_invoice_for_client_targeted_entry_without_project(): void
     {
         $entry = $this->makeEntry([
