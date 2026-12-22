@@ -145,6 +145,17 @@ bin/deploy deploy                                 # atomic release to prod
     override. Legacy strings are deliberately not bulk-converted, but a
     screen you touch must not leave new hard-coded strings behind, and
     a key change updates every locale overriding it in the same commit.
+11. **Production is look-but-don't-touch for agents.** The prod tree
+    (`/var/www/erp` — including `current/`, `shared/`, `.deploy-state/`
+    and any `erp.legacy-*` siblings), its database and its backup
+    destinations: LOOKING IS ALLOWED, EDITING IS PROHIBITED. Never
+    write files there, never run anything that mutates (that includes
+    artisan commands with side effects, `bin/deploy` against prod
+    paths, and config/cache rebuilds). If a prod change is needed,
+    tell the user exactly what to run and let them run it. Test rigs
+    under `/tmp` are fine. Reading prod files, logs and the health
+    endpoint for diagnosis is fine — just never print secret values
+    from prod's `.env`.
 
 ## Docs to keep updated
 
