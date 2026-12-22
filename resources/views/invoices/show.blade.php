@@ -157,6 +157,67 @@
                 </div>
             </div>
 
+            @if($invoice->items->whereNotNull('time_entry_id')->isNotEmpty())
+                <!-- Source Time Entries -->
+                @php($sourceItems = $invoice->items->whereNotNull('time_entry_id')->values())
+                <div class="bg-white rounded-lg shadow p-6" x-data="{ sourceOpen: false }">
+                    <div class="flex justify-between items-center mb-4">
+                        <h2 class="text-lg font-semibold text-gray-800">{{ __('invoices.source_entries.title') }}</h2>
+                        <button type="button" class="text-sm font-medium text-indigo-600 hover:text-indigo-800"
+                            @click="sourceOpen = !sourceOpen" :aria-expanded="sourceOpen ? 'true' : 'false'"
+                            x-text="sourceOpen ? '{{ __('invoices.source_entries.hide') }}' : '{{ __('invoices.source_entries.show') }}'">
+                            {{ __('invoices.source_entries.show') }}
+                        </button>
+                    </div>
+                    <div x-show="sourceOpen" x-cloak>
+                        <table class="min-w-full">
+                            <thead>
+                                <tr class="border-b">
+                                    <th class="text-left py-2 text-xs font-medium text-gray-500 uppercase">{{ __('invoices.source_entries.date') }}</th>
+                                    <th class="text-left py-2 text-xs font-medium text-gray-500 uppercase">{{ __('invoices.source_entries.staff') }}</th>
+                                    <th class="text-left py-2 text-xs font-medium text-gray-500 uppercase">{{ __('invoices.source_entries.client_project') }}</th>
+                                    <th class="text-left py-2 text-xs font-medium text-gray-500 uppercase">{{ __('invoices.source_entries.description') }}</th>
+                                    <th class="text-right py-2 text-xs font-medium text-gray-500 uppercase">{{ __('invoices.source_entries.hours') }}</th>
+                                    <th class="text-right py-2 text-xs font-medium text-gray-500 uppercase">{{ __('invoices.source_entries.rate') }}</th>
+                                    <th class="text-right py-2 text-xs font-medium text-gray-500 uppercase">{{ __('invoices.source_entries.amount') }}</th>
+                                </tr>
+                            </thead>
+                            <tbody class="divide-y">
+                                @foreach($sourceItems as $item)
+                                    <tr>
+                                        <td class="py-2 whitespace-nowrap">
+                                            <a href="{{ route('time-entries.show', $item->timeEntry) }}"
+                                                class="text-indigo-600 hover:text-indigo-800">
+                                                {{ $item->timeEntry->entry_date?->format('d M Y') ?? '-' }}
+                                            </a>
+                                        </td>
+                                        <td class="py-2">{{ $item->timeEntry->user?->name ?? '-' }}</td>
+                                        <td class="py-2">
+                                            {{ $item->timeEntry->client?->name ?? ($item->timeEntry->project?->client?->name ?? '-') }}
+                                            @if($item->timeEntry->project)
+                                                <span class="text-gray-400">/</span> {{ $item->timeEntry->project->name }}
+                                            @endif
+                                        </td>
+                                        <td class="py-3">{{ Str::limit($item->timeEntry->description, 50) }}</td>
+                                        <td class="py-2 text-right">{{ number_format($item->timeEntry->hours, 2) }}</td>
+                                        <td class="py-2 text-right">${{ number_format($item->timeEntry->effective_rate, 2) }}</td>
+                                        <td class="py-2 text-right font-medium">${{ number_format($item->timeEntry->hours * $item->timeEntry->effective_rate, 2) }}</td>
+                                    </tr>
+                                @endforeach
+                            </tbody>
+                        </table>
+                        @php($sourceHours = $sourceItems->sum(fn ($item) => (float) $item->timeEntry->hours))
+                        @php($sourceAmount = $sourceItems->sum(fn ($item) => (float) $item->timeEntry->hours * (float) $item->timeEntry->effective_rate))
+                        <p class="mt-3 text-sm text-gray-600">
+                            {{ __('invoices.source_entries.totals', [
+                                'hours' => number_format($sourceHours, 2),
+                                'amount' => number_format($sourceAmount, 2),
+                            ]) }}
+                        </p>
+                    </div>
+                </div>
+            @endif
+
             <!-- Payments -->
             <div class="bg-white rounded-lg shadow p-6">
                 <h2 class="text-lg font-semibold text-gray-800 mb-4">Payments</h2>
@@ -410,6 +471,15 @@
             </form>
         </div>
     </div>
+
+@push('styles')
+<style>
+/* Alpine hides the source-entries panel before init (x-cloak) — no global rule exists. */
+[x-cloak] {
+    display: none !important;
+}
+</style>
+@endpush
 
 @push('scripts')
 <script>

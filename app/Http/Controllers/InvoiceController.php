@@ -182,9 +182,19 @@ class InvoiceController extends Controller
         }
     }
 
+    /**
+     * Invoice detail screen. Line items carry their source time entry
+     * (invoice_items.time_entry_id) when the invoice was built from time
+     * entries, so the entry relations are eager-loaded for the source
+     * panel — the rest of the screen never touches them.
+     */
     public function show(Invoice $invoice)
     {
-        $invoice->load(['client', 'project', 'creator', 'items', 'allocations.payment', 'documents']);
+        $invoice->load([
+            'client', 'project', 'creator',
+            'items.timeEntry.user', 'items.timeEntry.client', 'items.timeEntry.project.client',
+            'allocations.payment', 'documents',
+        ]);
         $companyProfile = CompanyProfile::forEntity(IfrsPosting::resolveEntity()?->id);
 
         return view('invoices.show', compact('invoice', 'companyProfile'));

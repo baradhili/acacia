@@ -5,6 +5,21 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased] — 2026-12-22
 
+### Added — invoices: source time entries on the invoice screen
+
+Invoices built from time entries already record which entry each line
+came from (`invoice_items.time_entry_id`), but nothing surfaced the
+link after creation — tracing an invoice line back to its timesheet
+meant hand-querying. The invoice view now carries a "Source Time
+Entries" panel, shown only on invoices that have linked entries
+(manual invoices never see it). It renders collapsed behind a
+show/hide toggle so the billing detail stays out of the way until
+wanted, and lists each source entry — date, staff, client/project,
+description, hours, rate, amount — in invoice-line order, the date
+linking to the time entry, with a footer totalling hours and amount.
+
+## [Unreleased] — 2026-12-22
+
 ### Fixed — deploy: the config cache dropped module config, and the shared .env was unreadable by php-fpm
 
 Both surfaced on the first production takeover. `mergeConfigFrom` —
