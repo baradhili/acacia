@@ -63,9 +63,10 @@ usage() {
     cat <<'EOF'
 
 Usage:
-  bin/deploy [--conf=FILE] init    [--env-from=FILE] [--from=OLD_PROD_ROOT]
+  bin/deploy [--conf=FILE] init     [--env-from=FILE] [--from=OLD_PROD_ROOT]
                                         [--ref=REF] [--yes] [--no-backup]
-  bin/deploy [--conf=FILE] deploy  [--ref=REF] [--dry-run] [--no-backup]
+  bin/deploy [--conf=FILE] takeover [--ref=REF] [--yes] [--no-backup]
+  bin/deploy [--conf=FILE] deploy   [--ref=REF] [--dry-run] [--no-backup]
                                         [--yes] [--no-fetch]
   bin/deploy [--conf=FILE] rollback [--to=RELEASE_NAME] [--yes]
   bin/deploy [--conf=FILE] status
@@ -82,6 +83,10 @@ Usage:
   --from=DIR      existing prod root: rsync its storage/ and copy its
                   modules_statuses.json into shared/
   --to=NAME       specific release to roll back to
+
+init builds into a fresh DEPLOY_PATH; takeover converts the existing
+tree at DEPLOY_PATH in place (staging build, seconds-long swap, nginx
+docroot keeps working via a public -> current/public symlink).
 EOF
 }
 
@@ -110,6 +115,13 @@ DEPLOY_PATH="" DEPLOY_REF="" DEPLOY_PHP_BIN="" DEPLOY_COMPOSER=""
 DEPLOY_KEEP="" DEPLOY_HEALTH_URL="" DEPLOY_BACKUP="" DEPLOY_FPM_RELOAD=""
 STATE_DIR="" RELEASES_DIR="" SHARED_DIR="" CURRENT=""
 
+refresh_paths() { # deploy-root — (re)point the path globals at a root
+    STATE_DIR="$1/.deploy-state"
+    RELEASES_DIR="$1/releases"
+    SHARED_DIR="$1/shared"
+    CURRENT="$1/current"
+}
+
 load_conf() {
     CONF="${CONF:-${DEPLOY_CONF:-$REPO_ROOT/deploy.conf}}"
     [[ -f "$CONF" ]] || die "config not found: $CONF — copy deploy.conf.example to deploy.conf and set DEPLOY_PATH"
@@ -117,6 +129,12 @@ load_conf() {
     source "$CONF"
     [[ -n "$DEPLOY_PATH" ]] || die "DEPLOY_PATH must be set in $CONF"
     [[ "$DEPLOY_PATH" == /* ]] || die "DEPLOY_PATH must be absolute: $DEPLOY_PATH"
+    # Normalise trailing slashes: siblings like <path>.deploy-staging
+    # must never end up INSIDE the live tree, and "/" is never valid.
+    while [[ "$DEPLOY_PATH" != "/" && "$DEPLOY_PATH" == */ ]]; do
+        DEPLOY_PATH="${DEPLOY_PATH%/}"
+    done
+    [[ "$DEPLOY_PATH" != "/" ]] || die "DEPLOY_PATH cannot be /"
     DEPLOY_REF="${DEPLOY_REF:-origin/main}"
     DEPLOY_PHP_BIN="${DEPLOY_PHP_BIN:-php}"
     DEPLOY_COMPOSER="${DEPLOY_COMPOSER:-composer}"
@@ -126,10 +144,7 @@ load_conf() {
     DEPLOY_FPM_RELOAD="${DEPLOY_FPM_RELOAD:-}"
     # flag override (--no-backup) beats the config value
     DO_BACKUP="${DO_BACKUP:-$DEPLOY_BACKUP}"
-    STATE_DIR="$DEPLOY_PATH/.deploy-state"
-    RELEASES_DIR="$DEPLOY_PATH/releases"
-    SHARED_DIR="$DEPLOY_PATH/shared"
-    CURRENT="$DEPLOY_PATH/current"
+    refresh_paths "$DEPLOY_PATH"
 }
 
 require_command() { command -v "$1" >/dev/null 2>&1 || die "required command not found: $1"; }
@@ -193,7 +208,14 @@ confirm() {
     [[ "$answer" == "y" || "$answer" == "Y" || "$answer" == "yes" ]]
 }
 
-current_target() { readlink "$CURRENT" 2>/dev/null || true; }
+current_target() {
+    local t
+    t="$(readlink "$CURRENT" 2>/dev/null || true)"
+    [[ -z "$t" ]] && return 0
+    # releases flip with a relative target so the root stays movable
+    [[ "$t" == /* ]] || t="$DEPLOY_PATH/$t"
+    echo "$t"
+}
 
 meta_get() { # dir key
     sed -n "s/^$2=//p" "$1/.deploy-meta" 2>/dev/null | head -1
@@ -286,10 +308,12 @@ build_release() { # dir sha
     rm -f "$tarball"
 
     STEP="link shared state (.env, storage, module statuses)"
-    ln -sfn "$SHARED_DIR/.env" "$dir/.env"
+    # Relative links, so the whole deploy root can be moved without
+    # dangling (takeover renames the root into place).
+    ln -sfn ../../shared/.env "$dir/.env"
     rm -rf "$dir/storage"
-    ln -sfn "$SHARED_DIR/storage" "$dir/storage"
-    ln -sfn "$SHARED_DIR/modules_statuses.json" "$dir/modules_statuses.json"
+    ln -sfn ../../shared/storage "$dir/storage"
+    ln -sfn ../../shared/modules_statuses.json "$dir/modules_statuses.json"
 
     STEP="composer install (no-dev)"
     require_command "$DEPLOY_COMPOSER"
@@ -303,7 +327,7 @@ build_release() { # dir sha
     rm -rf "$dir/node_modules"
 
     STEP="public/storage link"
-    expected="$dir/storage/app/public"
+    expected="../storage/app/public"
     if [[ -e "$dir/public/storage" || -L "$dir/public/storage" ]] \
         && [[ "$(readlink "$dir/public/storage" 2>/dev/null || true)" != "$expected" ]]; then
         rm -rf "$dir/public/storage"
@@ -350,9 +374,10 @@ migrate_and_warm() { # dir
     artisan "$1" view:cache
 }
 
-flip_current() { # target-dir — atomic symlink swap
+flip_current() { # target-dir — atomic symlink swap; relative target so
+                  # the whole deploy root stays movable (takeover renames it)
     local tmp="$DEPLOY_PATH/.current.tmp.$$"
-    ln -sfn "$1" "$tmp"
+    ln -sfn "releases/$(basename "$1")" "$tmp"
     mv -T "$tmp" "$CURRENT"
 }
 
@@ -398,7 +423,7 @@ cmd_init() {
         # resumed — deleting imported prod state to retry is worse.
         # Anything else populated is refused outright.
         if [[ ! -d "$DEPLOY_PATH/.deploy-state" ]] || [[ -e "$DEPLOY_PATH/current" || -L "$DEPLOY_PATH/current" ]]; then
-            die "DEPLOY_PATH exists and is not empty: $DEPLOY_PATH — init creates the releases tree fresh and refuses to touch an unrelated populated directory (deployed already? use \`bin/deploy deploy\`)"
+            die "DEPLOY_PATH exists and is not empty: $DEPLOY_PATH — init builds into a fresh path only. To convert the existing tree in place, use \`bin/deploy takeover\`; already-converted trees take \`bin/deploy deploy\`"
         fi
         warn "resuming an unfinished init at $DEPLOY_PATH (no current release yet)"
     fi
@@ -495,6 +520,133 @@ The script never edits the running server. Make these changes by hand:
 
  Rollback is always: bin/deploy rollback   (code only — data restores
  go through backups:restore, docs/runbooks/backup-restore.md).
+EOF
+}
+
+# Convert the existing, running tree at DEPLOY_PATH into the releases
+# structure in place. Builds into a staging sibling while the old tree
+# keeps serving, then swaps the directories in a maintenance window and
+# leaves a `public -> current/public` symlink so the nginx docroot
+# ($DEPLOY_PATH/public) keeps working unchanged. The old tree is
+# preserved as $DEPLOY_PATH.legacy-<ts> for revert.
+cmd_takeover() {
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --ref=*)     OPT_REF="${1#*=}" ;;
+            --yes|-y)    ASSUME_YES=1 ;;
+            --no-backup) DO_BACKUP=0 ;;
+            *) die "takeover: unknown option $1" ;;
+        esac
+        shift
+    done
+    load_conf
+    require_command rsync
+
+    [[ -f "$DEPLOY_PATH/artisan" ]] \
+        || die "takeover expects the live app at DEPLOY_PATH=$DEPLOY_PATH (no artisan found there) — for a fresh, empty path use \`bin/deploy init\`"
+    local stage legacy
+    stage="$DEPLOY_PATH.deploy-staging"
+    legacy="$DEPLOY_PATH.legacy-$(date '+%Y%m%d-%H%M%S')"
+    [[ -e "$stage" ]] && die "staging tree already exists: $stage — remove it (it only ever holds copies) and rerun"
+    [[ -e "$legacy" ]] && die "$legacy already exists — move it aside first"
+
+    log "taking over $DEPLOY_PATH (staging: $stage, legacy will be kept: $legacy)"
+    mkdir -p "$stage/releases" "$stage/shared" "$stage/.deploy-state"
+    refresh_paths "$stage"
+    acquire_lock
+    setup_php_shim
+    tee_deploy_log
+
+    STEP="copy shared state (.env, storage, module statuses)"
+    install -m 600 "$DEPLOY_PATH/.env" "$SHARED_DIR/.env"
+    rsync -a "$DEPLOY_PATH/storage/" "$SHARED_DIR/storage/"
+    if [[ -f "$DEPLOY_PATH/modules_statuses.json" ]]; then
+        cp "$DEPLOY_PATH/modules_statuses.json" "$SHARED_DIR/modules_statuses.json"
+    else
+        cp "$REPO_ROOT/modules_statuses.json" "$SHARED_DIR/modules_statuses.json"
+        warn "no modules_statuses.json in the old tree — used the repository's"
+    fi
+    printf '%s\n' "$DEPLOY_PATH" > "$SHARED_DIR/.deploy-imported-from"
+    ok "copied shared state out of the live tree (contents never read)"
+
+    resolve_ref
+    local new="$RELEASES_DIR/$(date '+%Y%m%d-%H%M%S')-$SHORT_SHA"
+    [[ -e "$new" ]] && new="$new-$$"
+    printf 'Acacia takeover: %s (%s)\n  live tree : %s\n  staging   : %s\n  legacy    : %s (kept for revert)\n  downtime  : from confirmation until the swap completes\n' \
+        "$REF" "$SHA" "$DEPLOY_PATH" "$stage" "$legacy"
+    log "if queue workers or the scheduler can write files on the old tree, stop them before confirming"
+    confirm "Take over $DEPLOY_PATH now?" || die "aborted"
+    build_release "$new" "$SHA"
+
+    # Safety backup before the live tree is touched, run from the fully
+    # built staging release — same .env, same database.
+    if [[ "$DO_BACKUP" != "0" ]]; then
+        STEP="pre-takeover backup (backups:run --force)"
+        run_backup_in "$new" || die "pre-takeover backup failed — the live tree was not touched; fix backups and rerun"
+    else
+        warn "--no-backup: taking over without a fresh backup"
+    fi
+
+    STEP="maintenance mode on (old tree)"
+    artisan "$DEPLOY_PATH" down || die "could not put the old tree into maintenance mode — nothing was touched"
+    STEP="final storage catch-up copy"
+    rsync -a "$DEPLOY_PATH/storage/" "$SHARED_DIR/storage/"
+    migrate_and_warm "$new"
+    flip_current "$new"
+
+    STEP="swap directories"
+    mv "$DEPLOY_PATH" "$legacy"
+    if ! mv "$stage" "$DEPLOY_PATH"; then
+        mv "$legacy" "$DEPLOY_PATH"
+        artisan "$DEPLOY_PATH" up || true
+        die "could not move staging into place — old tree restored"
+    fi
+    ln -sfn current/public "$DEPLOY_PATH/public"
+    refresh_paths "$DEPLOY_PATH"
+    STEP="rewarm caches in the final location"
+    # The staging build cached config/routes/views with staging paths
+    # baked in (config serialises absolute filesystem roots) — rebuild
+    # them now that the tree lives at its final path.
+    artisan "$CURRENT" config:cache
+    artisan "$CURRENT" route:cache
+    artisan "$CURRENT" view:cache
+    STEP="maintenance mode off (new tree)"
+    artisan "$CURRENT" up || true
+
+    STEP="health check"
+    if ! health_check "$(app_url)"; then
+        warn "health check failed — reverting the takeover"
+        mv "$DEPLOY_PATH" "$stage"
+        mv "$legacy" "$DEPLOY_PATH"
+        refresh_paths "$DEPLOY_PATH"
+        artisan "$DEPLOY_PATH" up || true
+        die "takeover reverted to the old tree — check storage/logs; database NOT rolled back (migrations may have run)"
+    fi
+
+    log_line "takeover $SHORT_SHA $new (legacy $legacy)"
+    ok "took over $DEPLOY_PATH (release $SHORT_SHA; legacy at $legacy)"
+    takeover_notes "$legacy"
+}
+
+takeover_notes() { # legacy-path
+    cat <<EOF
+
+The old tree is preserved at $1 and nginx needed no change —
+$DEPLOY_PATH/public is now a symlink to current/public. Finish by hand:
+
+ 1. scheduler cron — point it through the release handle:
+        * * * * * cd $CURRENT && php artisan schedule:run >> /dev/null 2>&1
+    (adjust php to prod's version, e.g. php8.3)
+
+ 2. queue workers, if supervised — retarget the command at
+    $CURRENT/artisan and restart the group.
+
+ 3. revert, if ever needed, is just the two moves back:
+        mv $DEPLOY_PATH <somewhere> && mv $1 $DEPLOY_PATH
+    the database is NOT reverted — that stays with backups:restore
+    (docs/runbooks/backup-restore.md).
+
+ 4. decommission $1 once the new tree has settled.
 EOF
 }
 
@@ -700,10 +852,11 @@ tee_deploy_log() {
 
 main() {
     case "$CMD" in
-        init)     cmd_init "$@" ;;
-        deploy)   cmd_deploy "$@" ;;
-        rollback) cmd_rollback "$@" ;;
-        status)   cmd_status "$@" ;;
+        init)      cmd_init "$@" ;;
+        takeover)  cmd_takeover "$@" ;;
+        deploy)    cmd_deploy "$@" ;;
+        rollback)  cmd_rollback "$@" ;;
+        status)    cmd_status "$@" ;;
         help|-h|--help|*) usage; [[ "$CMD" == "help" || "$CMD" == "-h" || "$CMD" == "--help" ]] || exit 1 ;;
     esac
 }
