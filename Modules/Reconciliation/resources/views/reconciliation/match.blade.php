@@ -49,7 +49,7 @@
             <form method="GET" class="flex items-end gap-2">
                 <div>
                     <label for="q" class="block text-xs font-medium text-gray-500 mb-1">
-                        Search by reference or name (any amount, ±60 days)
+                        {{ __('reconciliation.match.search_label', ['days' => $searchDays]) }}
                     </label>
                     <input type="text" name="q" id="q" value="{{ $search }}" maxlength="100"
                         placeholder="e.g. PAY-2026-0001, Acme, AWS"
@@ -62,9 +62,12 @@
 
         @if ($search === '')
             <p class="px-4 py-2 text-xs text-gray-500 bg-gray-50 border-b border-gray-100">
-                Amount-close payments within ±14 days of the bank date —
-                {{ $transaction->type === \Modules\Reconciliation\Models\BankTransaction::TYPE_CREDIT ? 'client payments received' : 'supplier payments and employee reimbursements made' }}
-                — plus unreconciled ledger movements (reversals, direct postings) with no payment behind them.
+                {{ __('reconciliation.match.browse_hint', [
+                    'days' => $browseDays,
+                    'direction' => $transaction->type === \Modules\Reconciliation\Models\BankTransaction::TYPE_CREDIT
+                        ? __('reconciliation.match.browse_direction_in')
+                        : __('reconciliation.match.browse_direction_out'),
+                ]) }}
             </p>
         @endif
 
@@ -117,9 +120,9 @@
                         <tr>
                             <td colspan="6" class="px-4 py-6 text-sm text-gray-500">
                                 @if ($search === '')
-                                    No amount-close candidates within ±14 days — try the search, or match by id below.
+                                    {{ __('reconciliation.match.empty_browse', ['days' => $browseDays]) }}
                                 @else
-                                    Nothing matches "{{ $search }}" within ±60 days — try another term, or match by id below.
+                                    {{ __('reconciliation.match.empty_search', ['days' => $searchDays, 'q' => $search]) }}
                                 @endif
                             </td>
                         </tr>
@@ -128,6 +131,64 @@
             </table>
         </div>
     </div>
+
+    @if ($search !== '' && $reconciledCandidates->isNotEmpty())
+        <div class="bg-white rounded-lg shadow overflow-hidden mb-6">
+            <div class="px-4 py-3 border-b border-gray-200">
+                <h2 class="text-lg font-semibold text-gray-800">{{ __('reconciliation.match.reconciled_title') }}</h2>
+                <p class="text-xs text-gray-500 mt-1">{{ __('reconciliation.match.reconciled_intro') }}</p>
+            </div>
+            <div class="overflow-x-auto">
+                <table class="min-w-full divide-y divide-gray-200">
+                    <thead class="bg-gray-50">
+                        <tr>
+                            <th class="px-4 py-3 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">Type</th>
+                            <th class="px-4 py-3 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">Reference</th>
+                            <th class="px-4 py-3 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">Counterparty</th>
+                            <th class="px-4 py-3 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">Date</th>
+                            <th class="px-4 py-3 text-right text-xs font-medium text-gray-500 uppercase tracking-wider">Amount</th>
+                            <th class="px-4 py-3 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">{{ __('reconciliation.match.reconciled_claimed_by') }}</th>
+                        </tr>
+                    </thead>
+                    <tbody class="bg-white divide-y divide-gray-200">
+                        @foreach ($reconciledCandidates as $candidate)
+                            <tr class="bg-gray-50/50">
+                                <td class="px-4 py-3">
+                                    <span class="px-2 py-0.5 text-xs font-medium rounded-full bg-gray-100 text-gray-500">
+                                        {{ [
+                                            'bill_payment' => 'Supplier payment',
+                                            'reimbursement_payment' => 'Employee reimbursement',
+                                        ][$candidate['type']] ?? ucfirst($candidate['type']) }}
+                                    </span>
+                                </td>
+                                <td class="px-4 py-3 text-sm text-gray-500">{{ $candidate['reference'] }}</td>
+                                <td class="px-4 py-3 text-sm text-gray-500">{{ $candidate['counterparty'] ?? '—' }}</td>
+                                <td class="px-4 py-3 text-sm text-gray-500 whitespace-nowrap">
+                                    {{ \Carbon\Carbon::parse($candidate['date'])->format('d M Y') }}
+                                </td>
+                                <td class="px-4 py-3 text-sm text-right whitespace-nowrap text-gray-500">
+                                    ${{ number_format(abs((float) $candidate['amount']), 2) }}
+                                </td>
+                                <td class="px-4 py-3 text-sm text-gray-500">
+                                    <span class="px-2 py-0.5 text-xs font-medium rounded-full bg-amber-100 text-amber-800">
+                                        {{ __('reconciliation.match.reconciled_badge', ['id' => $candidate['claim_id']]) }}
+                                    </span>
+                                    <span class="block text-xs mt-1">{{ $candidate['claim_description'] }}</span>
+                                    @if ($candidate['claim_matched_at'])
+                                        <span class="block text-xs text-gray-400">
+                                            {{ __('reconciliation.match.reconciled_matched_at', [
+                                                'date' => $candidate['claim_matched_at']->format('d M Y'),
+                                            ]) }}
+                                        </span>
+                                    @endif
+                                </td>
+                            </tr>
+                        @endforeach
+                    </tbody>
+                </table>
+            </div>
+        </div>
+    @endif
 
     <div class="bg-white rounded-lg shadow p-6 mb-6">
         <h2 class="text-lg font-semibold text-gray-800 mb-1">{{ __('reconciliation.transfer.title') }}</h2>

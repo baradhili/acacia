@@ -1,8 +1,9 @@
 <?php
 
-// Reconciliation screen strings: the bank-vs-books cash check and the
-// statement import screen (Oct 2026). en is the complete base; en_AU
-// overrides only keys that differ in Australian English — none here.
+// Reconciliation screen strings: the bank-vs-books cash check, the
+// statement import screen (Oct 2026) and the manual match screen's
+// search guidance (Dec 2026). en is the complete base; en_AU overrides
+// only keys that differ in Australian English — none here.
 return [
 
     // Unexpected failures on the record-action endpoints (settle a
@@ -52,14 +53,40 @@ return [
         'file_hint' => 'Wise CSV export, MT940 or camt.053 XML — files up to 10MB, format detected automatically',
         'formats_title' => 'Accepted formats',
         'formats_body' => 'Any Wise statement download of this account: the transactions CSV export (transaction-history.csv or the older statement export), the MT940 statement, or the camt.053 XML report. Already-imported rows and non-completed movements (e.g. refunds) are skipped automatically, so re-uploading the same file — or the same period in a different format — is safe.',
+        'recommended_title' => 'Recommended format',
+        'recommended_first' => 'First import here: choose XML (CAMT.053) from Wise\'s export menu — the richest format, and the only one carrying the opening/closing balances that anchor the bank-vs-books cash check.',
+        'recommended_last' => 'You last imported :format on :when — export the same format again. Mixing formats is safe (already-imported rows dedupe), but staying with one keeps the statement balances flowing.',
+        'unsupported_note' => 'Wise also offers PDF, XLSX (Excel) and QIF downloads — none of those can be imported here (no parser for them; QIF targets personal-finance tools). Re-export as CSV, XML (CAMT.053) or MT940.',
+        'fee_note' => 'Card fees arrive as separate "Wise Charges for: CARD-…" lines in the CAMT.053 and MT940 statements — clear each with the Bank fees card on the match screen, not against the payment it belongs to.',
         'cancel' => 'Cancel',
         'submit' => 'Import statement',
 
         'imported' => 'Imported :count statement lines (:format)',
         'skipped' => ', skipped :count (already imported or not completed movements)',
         'first_issue' => '. First issue: :issue',
+        'format_changed' => '. Note: your last import was :was, this one is :is — already-imported rows were skipped either way.',
         'error_unreadable' => 'Cannot open file',
         'error_unrecognised' => 'Unrecognised statement format — export a statement from Wise (CSV, MT940 or camt.053 XML) and try again.',
+    ],
+
+    'match' => [
+        'search_label' => 'Search by reference or name (any amount, ±:days days)',
+        'browse_hint' => 'Amount-close payments within ±:days days of the bank date — :direction — plus unreconciled ledger movements (reversals, direct postings) with no payment behind them.',
+        'browse_direction_in' => 'client payments received',
+        'browse_direction_out' => 'supplier payments and employee reimbursements made',
+        'empty_browse' => 'No amount-close candidates within ±:days days — try the search, or match by id below.',
+        'empty_search' => 'Nothing matches ":q" within ±:days days — try another term, or match by id below.',
+
+        'reconciled_title' => 'Already reconciled',
+        'reconciled_intro' => 'These records match your search, but another bank line has already reconciled them — a payment reconciles once. If the claiming line looks like a duplicate import, unmatch it there first.',
+        'reconciled_claimed_by' => 'Reconciled by',
+        'reconciled_badge' => 'Bank line #:id',
+        'reconciled_matched_at' => 'matched :date',
+
+        'error_not_found' => 'Could not match to :type #:id — no such record exists.',
+        'error_bank_line_matched' => 'This bank line is already matched — unmatch it first.',
+        'error_target_reconciled' => ':type #:id is already reconciled by bank line #:claim — open that line on the reconciliation screen and unmatch it if this one is the true movement.',
+        'error_generic' => 'Could not match to :type #:id.',
     ],
 
     'interest_fees' => [

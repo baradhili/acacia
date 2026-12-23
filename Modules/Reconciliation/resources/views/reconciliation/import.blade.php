@@ -38,10 +38,30 @@
                 @enderror
             </div>
 
+            <div class="bg-green-50 border border-green-200 rounded-lg p-4 mb-6">
+                <h3 class="text-sm font-medium text-green-800">{{ __('reconciliation.import.recommended_title') }}</h3>
+                <p class="text-sm text-green-700 mt-1">
+                    @if ($lastImport)
+                        {{ __('reconciliation.import.recommended_last', [
+                            'format' => $lastImport->format,
+                            'when' => $lastImport->updated_at?->format('d M Y'),
+                        ]) }}
+                    @else
+                        {{ __('reconciliation.import.recommended_first') }}
+                    @endif
+                </p>
+            </div>
+
             <div class="bg-blue-50 border border-blue-200 rounded-lg p-4 mb-6">
                 <h3 class="text-sm font-medium text-blue-800">{{ __('reconciliation.import.formats_title') }}</h3>
                 <p class="text-sm text-blue-700 mt-1">
                     {{ __('reconciliation.import.formats_body') }}
+                </p>
+                <p class="text-sm text-blue-700 mt-2">
+                    {{ __('reconciliation.import.unsupported_note') }}
+                </p>
+                <p class="text-sm text-blue-700 mt-2">
+                    {{ __('reconciliation.import.fee_note') }}
                 </p>
             </div>
 

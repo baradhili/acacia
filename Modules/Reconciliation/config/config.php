@@ -17,6 +17,10 @@ return [
         // Account-keeping and transaction fees the bank charges.
         'bank_fees' => env('RECONCILIATION_BANK_FEES_ACCOUNT_CODE', 5950),
     ],
-    'search_window' => env('RECONCILIATION', 120),
+    // How many days around the bank line's date the match screen's
+    // reference/name search looks (the amount-close browse stays a
+    // fixed ±14). Named env key — a bare RECONCILIATION would read as
+    // a master switch.
+    'search_window' => env('RECONCILIATION_SEARCH_WINDOW', 120),
 
 ];

@@ -77,6 +77,19 @@ class BankTransaction extends Model
     }
 
     /**
+     * The one id every import path agrees on: Wise's CSV names a card
+     * spend CARD_TRANSACTION-<n> while its camt.053/MT940 statements
+     * name the same movement CARD-<n>, so the (source, source_id)
+     * dedupe missed cross-format duplicates until Dec 2026 (eleven
+     * phantom pending lines). Every importer canonicalises to the
+     * shorter form before the dedupe lookup and the insert.
+     */
+    public static function canonicalSourceId(string $sourceId): string
+    {
+        return preg_replace('/^CARD_TRANSACTION-/', 'CARD-', $sourceId);
+    }
+
+    /**
      * Get the client associated with this bank transaction
      */
     public function client(): BelongsTo

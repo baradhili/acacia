@@ -382,11 +382,79 @@ class StatementImportFormatsTest extends TestCase
         $this->assertEquals(1, BankStatement::distinct('closing_balance')->count('closing_balance'));
     }
 
-    public function test_csv_imports_store_no_statement_balances(): void
+    public function test_csv_imports_store_a_format_marker_but_no_statement_balances(): void
     {
         $this->service->import($this->fixture('csv'));
 
-        $this->assertEquals(0, BankStatement::count());
+        // The marker row keeps the import screen's format history (it
+        // recommends whatever was last used); it carries no balances,
+        // so it can never anchor the cash check.
+        $this->assertEquals(0, BankStatement::query()->whereNotNull('closing_balance')->count());
+        $marker = BankStatement::first();
+        $this->assertNotNull($marker);
+        $this->assertEquals('CSV', $marker->format);
+        $this->assertNull($marker->closing_balance);
+    }
+
+    public function test_card_spends_dedupe_across_the_csv_and_camt_id_schemes(): void
+    {
+        // Wise's CSV names a card spend CARD_TRANSACTION-<n> while its
+        // camt.053 names the same movement CARD-<n>; the dedupe key is
+        // (source, source_id), so before canonicalisation the second
+        // format re-imported the movement (Dec 2026: eleven phantom
+        // pending lines). Both orders must land on one line with the
+        // canonical id.
+        $csv = "ID,Status,Direction,\"Source amount (after fees)\",\"Source currency\",\"Target name\",\"Finished on\"\n"
+            ."CARD_TRANSACTION-4269206592,COMPLETED,OUT,14.98,AUD,\"RSEA Safety\",2026-09-01 03:28:45\n";
+        $camt = '<?xml version="1.0" encoding="UTF-8"?>
+<Document xmlns="urn:iso:std:iso:20022:tech:xsd:camt.053.001.10">
+    <BkToCstmrStmt>
+        <Stmt><Id>TEST-CARD-1</Id>
+            <Ntry><Amt Ccy="AUD">14.98</Amt><CdtDbtInd>DBIT</CdtDbtInd><Sts><Cd>BOOK</Cd></Sts><BookgDt><Dt>2026-09-01</Dt></BookgDt><BkTxCd><Prtry><Cd>CARD-4269206592</Cd></Prtry></BkTxCd></Ntry>
+        </Stmt>
+    </BkToCstmrStmt>
+</Document>';
+
+        $csvTemp = tempnam(sys_get_temp_dir(), 'csv_').'.csv';
+        $camtTemp = tempnam(sys_get_temp_dir(), 'camt_').'.xml';
+        file_put_contents($csvTemp, $csv);
+        file_put_contents($camtTemp, $camt);
+
+        try {
+            $first = $this->service->import($csvTemp);
+            $second = $this->service->import($camtTemp);
+
+            $this->assertEquals('CSV', $first['format']);
+            $this->assertEquals(1, $first['imported']);
+            $this->assertEquals(0, $second['imported']);
+            $this->assertEquals(1, $second['skipped']);
+            $this->assertEquals(1, BankTransaction::count());
+            $this->assertEquals('CARD-4269206592', BankTransaction::query()->first()->source_id);
+
+            // And the reverse order: statement format first, CSV after.
+            BankTransaction::query()->delete();
+            $this->service->import($camtTemp);
+            $reverse = $this->service->import($csvTemp);
+
+            $this->assertEquals(0, $reverse['imported']);
+            $this->assertEquals(1, BankTransaction::count());
+        } finally {
+            unlink($csvTemp);
+            unlink($camtTemp);
+        }
+    }
+
+    public function test_last_import_reflects_the_most_recent_format(): void
+    {
+        $this->assertNull($this->service->lastImport());
+
+        $this->service->import($this->fixture('mt940'));
+        $this->assertEquals('MT940', $this->service->lastImport()->format);
+
+        $this->service->import($this->fixture('csv'));
+        $last = $this->service->lastImport();
+        $this->assertEquals('CSV', $last->format);
+        $this->assertNull($last->closing_balance);
     }
 
     // ============================================================

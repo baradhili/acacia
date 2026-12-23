@@ -171,7 +171,7 @@ class WiseCsvImportTest extends TestCase
     {
         $this->service->importFromCsv($this->historyFixture());
 
-        $transaction = BankTransaction::where('source_id', 'CARD_TRANSACTION-4269206592')->first();
+        $transaction = BankTransaction::where('source_id', 'CARD-4269206592')->first();
         $this->assertNotNull($transaction);
         $this->assertEquals(BankTransaction::TYPE_DEBIT, $transaction->type);
         $this->assertEquals(-14.98, (float) $transaction->amount);
@@ -187,7 +187,7 @@ class WiseCsvImportTest extends TestCase
         $this->service->importFromCsv($this->historyFixture());
 
         // 213.95 AUD bought 151.20 USD — the AUD account movement is 213.95
-        $transaction = BankTransaction::where('source_id', 'CARD_TRANSACTION-4181578920')->first();
+        $transaction = BankTransaction::where('source_id', 'CARD-4181578920')->first();
         $this->assertNotNull($transaction);
         $this->assertEquals(-213.95, (float) $transaction->amount);
         $this->assertEquals('AUD', $transaction->currency);
@@ -198,8 +198,8 @@ class WiseCsvImportTest extends TestCase
     {
         $this->service->importFromCsv($this->historyFixture());
 
-        $this->assertNull(BankTransaction::where('source_id', 'CARD_TRANSACTION-4181578199')->first());
-        $this->assertNull(BankTransaction::where('source_id', 'CARD_TRANSACTION-4181578116')->first());
+        $this->assertNull(BankTransaction::where('source_id', 'CARD-4181578199')->first());
+        $this->assertNull(BankTransaction::where('source_id', 'CARD-4181578116')->first());
     }
 
     public function test_transaction_history_notprovided_reference_is_cleared(): void

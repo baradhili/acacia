@@ -5,6 +5,48 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased] — 2026-12-23
 
+### Fixed — reconciliation: cross-format card duplicates hid already-reconciled payments
+
+Matching a pending card line against `SPAY-2026-0026` failed as
+"cannot be found" for two stacked reasons. First, Wise names the same
+card spend differently per download — `CARD_TRANSACTION-<n>` in the
+CSV history, `CARD-<n>` in the camt.053/MT940 statements — and the
+import dedupe keys on `(source, source_id)`, so importing the camt.053
+statement over a CSV-covered period re-imported eleven card movements
+as fresh pending lines while the payments they mirrored were already
+reconciled by their CSV twins. Second, the match screen's no-reuse
+rule hides a reconciled payment from every candidate list, and the
+by-id refusal could not distinguish "does not exist" from "already
+reconciled" — so the payment was invisible everywhere. Source ids are
+now canonicalised (`CARD_TRANSACTION-` → `CARD-`, the statement
+formats' own form) on every import path, so the same movement dedupes
+across formats in either order; the stranded duplicates on existing
+installs are cleared by hand (the twin rows carry no reconciliation
+history of their own). The match screen's search now also shows an
+"Already reconciled" counter-list — the records the query names that
+another bank line has claimed, each with the claiming line named —
+and a refused match says which bank line holds the target instead of
+the old three-way guess.
+
+### Changed — reconciliation: search window surfaced on screen; import screen format guidance
+
+The match screen's reference/name search window is configurable
+(`RECONCILIATION_SEARCH_WINDOW`, default 120 days; renamed from a
+too-generic `RECONCILIATION` env key before anyone had set it) and the
+screen's labels now state the window they actually use — they had
+hard-coded "±60 days" text that drifted when the window was made
+configurable. The import screen recommends the format the screener
+last used (and records it: balanced statements already stored their
+header, CSV imports now leave a balance-free marker row that can
+never anchor the cash check), recommending camt.053 outright on a
+fresh install as the only Wise download carrying opening/closing
+balances; it names PDF, XLSX and QIF as not importable, notes that
+card fees arrive as separate "Wise Charges" lines to clear with the
+Bank fees card, and a format switch appends a caution to the import
+result rather than blocking it.
+
+## [Unreleased] — 2026-12-23
+
 ### Added — suppliers: per-supplier transactions from the supplier screens
 
 The supplier record held contact details and documents but nothing

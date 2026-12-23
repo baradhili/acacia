@@ -54,9 +54,21 @@ class ReconciliationController extends Controller
         return view('reconciliation.index', compact('pending', 'matched', 'unreconciledLedger', 'stats', 'cashCheck', 'reversibleTransfers'));
     }
 
+    /**
+     * The upload screen. Recommends the format the screener last used
+     * (statement headers and the CSV marker keep that history); with
+     * no imports yet it recommends the richest format, camt.053 — the
+     * only Wise download carrying opening/closing balances, which is
+     * what anchors the bank-vs-books cash check.
+     */
     public function import()
     {
-        return view('reconciliation.import');
+        $lastImport = $this->statementImport->lastImport();
+
+        return view('reconciliation.import', [
+            'lastImport' => $lastImport,
+            'recommendedFormat' => $lastImport?->format ?? StatementImportService::FORMAT_CAMT,
+        ]);
     }
 
     /**
@@ -70,6 +82,11 @@ class ReconciliationController extends Controller
         $request->validate([
             'statement' => 'required|file|max:10240|extensions:csv,txt,xml,mt940,camt,sta',
         ]);
+
+        // Captured before the import: if the upload turns out to be a
+        // different format than the last one, say so afterwards — a
+        // caution, never a block.
+        $previousFormat = $this->statementImport->lastImport()?->format;
 
         $result = $this->statementImport->import($request->file('statement')->getRealPath());
 
@@ -94,6 +111,12 @@ class ReconciliationController extends Controller
         }
         if (! empty($result['errors'])) {
             $message .= __('reconciliation.import.first_issue', ['issue' => $result['errors'][0]]);
+        }
+        if ($previousFormat !== null && $previousFormat !== $result['format']) {
+            $message .= __('reconciliation.import.format_changed', [
+                'was' => $previousFormat,
+                'is' => $result['format'],
+            ]);
         }
 
         return redirect()->route('reconciliation.index')->with('success', $message.'.');
@@ -132,7 +155,11 @@ class ReconciliationController extends Controller
      * candidates (±14 days to allow for bank lag, amount-close — client
      * payments for money in, supplier payments for money out) plus a
      * reference/counterparty search that ignores the amount for the
-     * lines the bank grossed up or split.
+     * lines the bank grossed up or split. The search window is
+     * configurable (reconciliation.search_window, 120 days by default).
+     * A search also shows the already-reconciled counter-list: records
+     * the query names that another bank line has claimed — the "cannot
+     * be found" payment of Dec 2026 was exactly that.
      */
     public function matchScreen(Request $request, BankTransaction $transaction)
     {
@@ -142,13 +169,19 @@ class ReconciliationController extends Controller
         }
 
         $search = trim((string) $request->query('q', ''));
+        $searchDays = (int) config('reconciliation.search_window', 120);
+        $browseDays = 14;
 
         $candidates = $this->reconciliation->getAvailableTransactionsForLinking(
             $transaction,
             null,
             50,
-            $search !== '' ? ['days' => config('reconciliation.search_window'), 'q' => $search] : ['days' => 14]
+            $search !== '' ? ['days' => $searchDays, 'q' => $search] : ['days' => $browseDays]
         );
+
+        $reconciledCandidates = $search !== ''
+            ? $this->reconciliation->getAlreadyReconciledMatches($transaction, $search, ['days' => $searchDays])
+            : collect();
 
         // EntityScope cannot resolve an entity-less account, so the
         // entity is filtered explicitly (the TaxReportController
@@ -170,7 +203,16 @@ class ReconciliationController extends Controller
             ? $this->payrollLiabilities->settlablePayables($entity)
             : collect();
 
-        return view('reconciliation.match', compact('transaction', 'candidates', 'search', 'bankAccounts', 'payableAccounts'));
+        return view('reconciliation.match', compact(
+            'transaction',
+            'candidates',
+            'reconciledCandidates',
+            'search',
+            'searchDays',
+            'browseDays',
+            'bankAccounts',
+            'payableAccounts',
+        ));
     }
 
     /**
@@ -319,6 +361,8 @@ class ReconciliationController extends Controller
     /**
      * Record a manual match and learn from it: the counterparty is
      * remembered so the auto-matcher can pair its future bank lines.
+     * A refusal says why (the service's reason code), naming the bank
+     * line that already reconciled the target when that is the cause.
      */
     public function storeMatch(Request $request, BankTransaction $transaction)
     {
@@ -337,11 +381,39 @@ class ReconciliationController extends Controller
 
         if (! $ok) {
             return back()->withInput()
-                ->with('error', "Could not match to {$validated['type']} #{$validated['target_id']} — it may not exist, it may already be reconciled to another bank line, or this bank line is already matched.");
+                ->with('error', $this->matchRefusalMessage(
+                    $this->reconciliation->lastLinkError,
+                    $validated['type'],
+                    (int) $validated['target_id'],
+                    $this->reconciliation->lastLinkClaimBankLineId,
+                ));
         }
 
         return redirect()->route('reconciliation.index')
             ->with('success', "Matched to {$validated['type']} #{$validated['target_id']} — noted for future auto-matching.");
+    }
+
+    /**
+     * Translate a manualOverrideLink() refusal code into the specific
+     * screen message — the three-way guess this replaces could not
+     * distinguish "does not exist" from "already reconciled".
+     */
+    private function matchRefusalMessage(?string $code, string $type, int $targetId, ?int $claimBankLineId): string
+    {
+        return match ($code) {
+            'not_found' => __('reconciliation.match.error_not_found', [
+                'type' => $type, 'id' => $targetId,
+            ]),
+            'bank_line_matched' => __('reconciliation.match.error_bank_line_matched'),
+            'target_reconciled' => $claimBankLineId !== null
+                ? __('reconciliation.match.error_target_reconciled', [
+                    'type' => $type, 'id' => $targetId, 'claim' => $claimBankLineId,
+                ])
+                : __('reconciliation.match.error_not_found', ['type' => $type, 'id' => $targetId]),
+            default => __('reconciliation.match.error_generic', [
+                'type' => $type, 'id' => $targetId,
+            ]),
+        };
     }
 
     /**

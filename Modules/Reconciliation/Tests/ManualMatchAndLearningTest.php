@@ -262,6 +262,55 @@ class ManualMatchAndLearningTest extends TestCase
         $this->assertTrue($this->service->manualOverrideLink($secondLine, 'payment', $payment->id));
     }
 
+    public function test_a_consumed_payment_surfaces_in_the_already_reconciled_counter_list(): void
+    {
+        // The Dec 2026 "cannot be found" case: a payment matching the
+        // search existed, was completed, was in the window — and was
+        // claimed by its own earlier match, which silently hid it from
+        // the candidates. The counter-list names it and its claimer,
+        // and the by-id refusal says which bank line holds it.
+        $acme = $this->client();
+        $payment = $this->payment($acme, 1500.00, '2026-09-10');
+        $claimingLine = $this->bankLine(['payer_name' => 'Acme Corp']);
+        $this->service->manualOverrideLink($claimingLine, 'payment', $payment->id);
+
+        $phantomLine = $this->bankLine(['payer_name' => 'Acme Corp', 'reference' => null]);
+
+        $rows = $this->service->getAlreadyReconciledMatches($phantomLine, 'acme');
+        $this->assertCount(1, $rows);
+        $this->assertSame($payment->id, $rows->first()['id']);
+        $this->assertSame((int) $claimingLine->id, $rows->first()['claim_id']);
+        $this->assertSame((float) $claimingLine->amount, $rows->first()['claim_amount']);
+
+        // The match screen carries the counter-list with a search,
+        // and nothing without one.
+        $this->actingAs($this->user)
+            ->get(route('reconciliation.match', ['transaction' => $phantomLine, 'q' => 'acme']))
+            ->assertOk()
+            ->assertViewHas('reconciledCandidates', fn ($rows) => $rows->isNotEmpty()
+                && $rows->first()['claim_id'] === (int) $claimingLine->id);
+        $this->actingAs($this->user)
+            ->get(route('reconciliation.match', $phantomLine))
+            ->assertOk()
+            ->assertViewHas('reconciledCandidates', fn ($rows) => $rows->isEmpty());
+
+        // The by-id refusal reports the reason and names the claimer.
+        $this->assertFalse($this->service->manualOverrideLink($phantomLine, 'payment', $payment->id));
+        $this->assertSame('target_reconciled', $this->service->lastLinkError);
+        $this->assertSame((int) $claimingLine->id, $this->service->lastLinkClaimBankLineId);
+
+        $this->actingAs($this->user)
+            ->post(route('reconciliation.match.store', $phantomLine), [
+                'type' => 'payment',
+                'target_id' => $payment->id,
+            ])
+            ->assertSessionHas('error', __('reconciliation.match.error_target_reconciled', [
+                'type' => 'payment',
+                'id' => $payment->id,
+                'claim' => $claimingLine->id,
+            ]));
+    }
+
     public function test_matching_by_id_and_unmatching(): void
     {
         $acme = $this->client();

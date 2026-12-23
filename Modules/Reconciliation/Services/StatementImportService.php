@@ -17,15 +17,20 @@ use Modules\Reconciliation\Services\StatementParsers\Mt940StatementParser;
  * CSV feed's invariants: source stays "wise" (every supported format is
  * a Wise export of the same movements, and the TRANSFER-… id names
  * them, so importing the same period in a second format skips as
- * duplicates instead of duplicating), debits store negative, and rows
- * without a usable date or with a zero amount are skipped as noise.
+ * duplicates instead of duplicating; card ids are canonicalised —
+ * CARD_TRANSACTION-<n> becomes CARD-<n>, the id Wise's camt.053/MT940
+ * statements already use — so cards dedupe across formats too), debits
+ * store negative, and rows without a usable date or with a zero
+ * amount are skipped as noise.
  *
  * Statements that carry balances (MT940, camt.053) also store their
  * header — opening/closing balance and dates — keyed on the
  * statement's own id, so re-importing refreshes the anchor instead of
  * duplicating it. The Wise CSV layouts carry no balances and store
- * nothing: the cash check's actual side stays the running sum until a
- * balanced format lands.
+ * only a format marker row (null balances, never an anchor), so the
+ * import screen can recommend whatever was last used; the cash
+ * check's actual side stays the running sum until a balanced format
+ * lands.
  */
 class StatementImportService
 {
@@ -38,6 +43,13 @@ class StatementImportService
     public const FORMAT_MT940 = 'MT940';
 
     public const FORMAT_CAMT = 'CAMT.053';
+
+    /**
+     * The statement_id of the CSV format marker row — a reserved id no
+     * balanced statement can carry, so the marker and real anchors
+     * never collide.
+     */
+    public const CSV_MARKER_ID = 'CSV-HISTORY';
 
     public function __construct(
         private ReconciliationService $reconciliation,
@@ -83,6 +95,11 @@ class StatementImportService
             return $result;
         }
 
+        // The CSV layout carries no balances, so nothing anchors — but
+        // the import screen recommends whatever was last used, so the
+        // format leaves a marker row (see noteCsvImport).
+        $this->noteCsvImport();
+
         // The CSV path's message text is its own (tests assert it);
         // only the format tag is added here.
         return $result + ['format' => self::FORMAT_CSV];
@@ -115,7 +132,7 @@ class StatementImportService
             $errors = [];
 
             foreach ($rows as $row) {
-                $sourceId = (string) ($row['source_id'] ?? '');
+                $sourceId = BankTransaction::canonicalSourceId((string) ($row['source_id'] ?? ''));
 
                 if ($row['transaction_date'] === null) {
                     $skipped++;
@@ -199,5 +216,46 @@ class StatementImportService
                 'closing_balance' => $statement['closing_balance'] ?? null,
             ],
         );
+    }
+
+    /**
+     * Record that the last import was a CSV (transaction-history.csv
+     * or the older statement export): a marker row with no balances,
+     * so it never becomes a cash-check anchor (the anchor queries
+     * filter on non-null balances), but does keep the format history
+     * the import screen recommends from accurate. Fixed statement_id,
+     * so repeat CSV imports refresh one marker instead of stacking.
+     */
+    private function noteCsvImport(): void
+    {
+        BankStatement::updateOrCreate(
+            [
+                'source' => BankTransaction::SOURCE_WISE,
+                'statement_id' => self::CSV_MARKER_ID,
+            ],
+            [
+                'format' => self::FORMAT_CSV,
+                'external_account' => null,
+                'currency' => null,
+                'opening_date' => null,
+                'closing_date' => null,
+                'opening_balance' => null,
+                'closing_balance' => null,
+            ],
+        );
+    }
+
+    /**
+     * The most recent import's record, by whatever the screener last
+     * uploaded: balanced statements stored their header, CSV imports
+     * their marker. Null when nothing has been imported yet — the
+     * caller then recommends the richest format outright.
+     */
+    public function lastImport(): ?BankStatement
+    {
+        return BankStatement::query()
+            ->orderByDesc('updated_at')
+            ->orderByDesc('id')
+            ->first();
     }
 }

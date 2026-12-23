@@ -45,7 +45,9 @@ use Modules\Reconciliation\Models\ReconciliationHistory;
  * Match screen, never automatically — the auto-create service
  * methods were retired Sep 2026 per maintainer decision. The import
  * stores debits negative; every amount comparison or categorisation
- * works in magnitudes.
+ * works in magnitudes, and source ids are canonicalised
+ * (CARD_TRANSACTION-<n> to CARD-<n>) so the same movement dedupes
+ * across Wise's CSV and statement downloads.
  */
 class ReconciliationService
 {
@@ -70,6 +72,23 @@ class ReconciliationService
         Transaction::CE => 'Contra entry',
         Transaction::JN => 'Journal entry',
     ];
+
+    /**
+     * Reason code of the most recent manualOverrideLink() refusal
+     * (null after a success): invalid_type, not_found,
+     * bank_line_matched or target_reconciled. The controller maps the
+     * code to a translated message, so the screen can say why a match
+     * was refused instead of guessing.
+     */
+    public ?string $lastLinkError = null;
+
+    /**
+     * With lastLinkError = target_reconciled: the id of the bank line
+     * that already reconciled the target — the message names it so the
+     * "cannot be found" mystery of Dec 2026 (a payment hidden behind
+     * its own earlier match) cannot recur silently.
+     */
+    public ?int $lastLinkClaimBankLineId = null;
 
     /**
      * Import a bank statement CSV export (Wise). Two layouts are
@@ -169,6 +188,8 @@ class ReconciliationService
         if (! $sourceId) {
             throw new \InvalidArgumentException('Row without an ID');
         }
+        $isCard = str_starts_with($sourceId, 'CARD_TRANSACTION');
+        $sourceId = BankTransaction::canonicalSourceId($sourceId);
         if ($status !== 'COMPLETED') {
             throw new \InvalidArgumentException("{$sourceId}: skipped (status {$status})");
         }
@@ -224,7 +245,7 @@ class ReconciliationService
             ]), true];
         }
 
-        $description = (str_starts_with($sourceId, 'CARD_TRANSACTION') ? 'Card payment to ' : 'Payment to ')
+        $description = ($isCard ? 'Card payment to ' : 'Payment to ')
             .($targetName ?? 'unknown payee')
             .($category !== null && strcasecmp($category, 'Money added') !== 0 ? " — {$category}" : '');
 
@@ -255,6 +276,7 @@ class ReconciliationService
     private function importStatementRow(array $row, callable $get): array
     {
         $sourceId = $get($row, 'TransferWise ID');
+        $sourceId = $sourceId !== null ? BankTransaction::canonicalSourceId($sourceId) : null;
         $date = $get($row, 'Date');
         $amount = $this->csvNumber($get($row, 'Amount'));
         $currency = $get($row, 'Currency') ?? 'AUD';
@@ -1380,9 +1402,13 @@ class ReconciliationService
         int $transactionId,
         ?string $notes = null
     ): bool {
+        $this->lastLinkError = null;
+        $this->lastLinkClaimBankLineId = null;
+
         // Validate transaction type ('expense' kept as a legacy alias)
         $validTypes = ['invoice', 'payment', 'bill', 'bill_payment', 'reimbursement_payment', 'expense', 'ledger'];
         if (! in_array($transactionType, $validTypes)) {
+            $this->lastLinkError = 'invalid_type';
             Log::warning('Invalid transaction type for manual override', [
                 'transaction_type' => $transactionType,
                 'bank_transaction_id' => $bankTransaction->id,
@@ -1394,6 +1420,7 @@ class ReconciliationService
         // Validate that the transaction exists based on type
         $transaction = $this->findTransaction($transactionType, $transactionId);
         if (! $transaction) {
+            $this->lastLinkError = 'not_found';
             Log::error('Transaction not found for manual override', [
                 'transaction_type' => $transactionType,
                 'transaction_id' => $transactionId,
@@ -1404,6 +1431,7 @@ class ReconciliationService
 
         // Validate transaction is not already matched
         if ($bankTransaction->status === BankTransaction::STATUS_MATCHED) {
+            $this->lastLinkError = 'bank_line_matched';
             Log::warning('Bank transaction already matched, cannot manually override', [
                 'bank_transaction_id' => $bankTransaction->id,
             ]);
@@ -1415,16 +1443,19 @@ class ReconciliationService
         // reconciled it, another cannot claim it again (the learned
         // matcher enforces the same no-reuse rule).
         if (in_array($transactionType, ['payment', 'bill_payment', 'reimbursement_payment'], true)
-            && BankTransaction::query()
+            && ($claim = BankTransaction::query()
                 ->where('status', BankTransaction::STATUS_MATCHED)
                 ->where('matched_transaction_type', $transactionType)
                 ->where('matched_transaction_id', $transactionId)
-                ->exists()
+                ->first()) !== null
         ) {
+            $this->lastLinkError = 'target_reconciled';
+            $this->lastLinkClaimBankLineId = (int) $claim->id;
             Log::warning('Target transaction already reconciled by another bank line', [
                 'transaction_type' => $transactionType,
                 'transaction_id' => $transactionId,
                 'bank_transaction_id' => $bankTransaction->id,
+                'claimed_by' => $claim->id,
             ]);
 
             return false;
@@ -1469,6 +1500,7 @@ class ReconciliationService
             return true;
 
         } catch (\Exception $e) {
+            $this->lastLinkError = 'exception';
             Log::error('Failed to manually link bank transaction', [
                 'bank_transaction_id' => $bankTransaction->id,
                 'transaction_type' => $transactionType,
@@ -1510,11 +1542,13 @@ class ReconciliationService
     }
 
     /**
-     * Subquery excluding payment targets another matched bank line has
-     * already reconciled — the learned matcher's no-reuse rule, applied
-     * to the manual candidate tiers too.
+     * Subquery matching payment targets another matched bank line has
+     * already reconciled — the learned matcher's no-reuse rule. The
+     * candidate tiers pair it with whereNotExists (hide the claimed);
+     * the already-reconciled counter-list pairs it with whereExists
+     * (surface exactly those, named).
      */
-    protected function notAlreadyReconciled(string $type): \Closure
+    protected function alreadyReconciled(string $type): \Closure
     {
         $table = match ($type) {
             'bill_payment' => 'bill_payments.id',
@@ -1628,7 +1662,7 @@ class ReconciliationService
                 }))
                 ->whereBetween('payment_date', [$dateFrom, $dateTo])
                 ->where('status', Payment::STATUS_COMPLETED)
-                ->whereNotExists($this->notAlreadyReconciled('payment'))
+                ->whereNotExists($this->alreadyReconciled('payment'))
                 ->limit($limit)
                 ->get()
                 ->map(function ($payment) {
@@ -1686,7 +1720,7 @@ class ReconciliationService
                 }))
                 ->whereBetween('payment_date', [$dateFrom, $dateTo])
                 ->where('status', BillPayment::STATUS_COMPLETED)
-                ->whereNotExists($this->notAlreadyReconciled('bill_payment'))
+                ->whereNotExists($this->alreadyReconciled('bill_payment'))
                 ->limit($limit)
                 ->get()
                 ->map(function ($billPayment) {
@@ -1719,7 +1753,7 @@ class ReconciliationService
                 }))
                 ->whereBetween('payment_date', [$dateFrom, $dateTo])
                 ->where('status', ReimbursementPayment::STATUS_COMPLETED)
-                ->whereNotExists($this->notAlreadyReconciled('reimbursement_payment'))
+                ->whereNotExists($this->alreadyReconciled('reimbursement_payment'))
                 ->limit($limit)
                 ->get()
                 ->map(function ($reimbursement) {
@@ -1798,6 +1832,127 @@ class ReconciliationService
         }
 
         return $results->take($limit);
+    }
+
+    /**
+     * The counter-list to a search: payment-tier records the query
+     * names that another matched bank line has already reconciled.
+     * The candidate search deliberately hides those (the no-reuse
+     * rule), which until Dec 2026 read on screen as "cannot be found"
+     * — the payment existed, was completed, was in the window, and was
+     * claimed by its own earlier match. Each row carries the claiming
+     * bank line so the screener can see where the payment went.
+     *
+     * Mirrors the search tiers (direction-picked, reference/name
+     * predicates, no amount constraint) over the same window the
+     * search uses.
+     *
+     * @param  array{days?: int}  $opts  days widens the date window (the match screen passes the configured search window)
+     * @return Collection<int, array{
+     *     type: string, id: int, reference: mixed, amount: mixed, date: mixed,
+     *     counterparty: ?string, claim_id: int, claim_description: ?string,
+     *     claim_amount: float, claim_date: ?Carbon, claim_matched_at: ?Carbon,
+     * }>
+     */
+    public function getAlreadyReconciledMatches(
+        BankTransaction $bankTransaction,
+        string $q,
+        array $opts = []
+    ): Collection {
+        $q = mb_strtolower(trim($q));
+        if ($q === '') {
+            return collect();
+        }
+
+        $days = max(1, (int) ($opts['days'] ?? config('reconciliation.search_window', 60)));
+        $dateFrom = $bankTransaction->transaction_date->copy()->subDays($days);
+        $dateTo = $bankTransaction->transaction_date->copy()->addDays($days);
+
+        $rows = collect();
+
+        if ($bankTransaction->type === BankTransaction::TYPE_CREDIT) {
+            Payment::query()
+                ->where(function ($w) use ($q) {
+                    $w->where('payment_number', 'like', "%{$q}%")
+                        ->orWhere('reference', 'like', "%{$q}%")
+                        ->orWhereHas('client', fn ($c) => $c->where('name', 'like', "%{$q}%"));
+                })
+                ->whereBetween('payment_date', [$dateFrom, $dateTo])
+                ->where('status', Payment::STATUS_COMPLETED)
+                ->whereExists($this->alreadyReconciled('payment'))
+                ->limit(50)
+                ->get()
+                ->each(fn ($payment) => $rows->push([
+                    'type' => 'payment',
+                    'id' => $payment->id,
+                    'reference' => $payment->payment_number,
+                    'amount' => $payment->amount,
+                    'date' => $payment->payment_date,
+                    'counterparty' => $payment->client?->name ?? 'Unknown',
+                ]));
+        } else {
+            BillPayment::query()
+                ->where(function ($w) use ($q) {
+                    $w->where('payment_number', 'like', "%{$q}%")
+                        ->orWhere('reference', 'like', "%{$q}%")
+                        ->orWhereHas('supplier', fn ($s) => $s->where('name', 'like', "%{$q}%"));
+                })
+                ->whereBetween('payment_date', [$dateFrom, $dateTo])
+                ->where('status', BillPayment::STATUS_COMPLETED)
+                ->whereExists($this->alreadyReconciled('bill_payment'))
+                ->limit(50)
+                ->get()
+                ->each(fn ($billPayment) => $rows->push([
+                    'type' => 'bill_payment',
+                    'id' => $billPayment->id,
+                    'reference' => $billPayment->payment_number,
+                    'amount' => $billPayment->amount,
+                    'date' => $billPayment->payment_date,
+                    'counterparty' => $billPayment->supplier?->name ?? 'Unknown',
+                ]));
+
+            ReimbursementPayment::query()
+                ->where(function ($w) use ($q) {
+                    $w->where('payment_number', 'like', "%{$q}%")
+                        ->orWhere('reference', 'like', "%{$q}%")
+                        ->orWhereHas('employee', fn ($e) => $e->where('name', 'like', "%{$q}%"));
+                })
+                ->whereBetween('payment_date', [$dateFrom, $dateTo])
+                ->where('status', ReimbursementPayment::STATUS_COMPLETED)
+                ->whereExists($this->alreadyReconciled('reimbursement_payment'))
+                ->limit(50)
+                ->get()
+                ->each(fn ($reimbursement) => $rows->push([
+                    'type' => 'reimbursement_payment',
+                    'id' => $reimbursement->id,
+                    'reference' => $reimbursement->payment_number,
+                    'amount' => $reimbursement->amount,
+                    'date' => $reimbursement->payment_date,
+                    'counterparty' => $reimbursement->employee?->name ?? 'Unknown',
+                ]));
+        }
+
+        if ($rows->isEmpty()) {
+            return $rows;
+        }
+
+        // The claiming bank line for each target, keyed for lookup.
+        $claims = BankTransaction::matched()
+            ->whereNotNull('matched_transaction_id')
+            ->get(['id', 'matched_transaction_type', 'matched_transaction_id', 'description', 'amount', 'transaction_date', 'matched_at'])
+            ->groupBy('matched_transaction_type')
+            ->map(fn ($group) => $group->keyBy(fn ($line) => (int) $line->matched_transaction_id));
+
+        return $rows
+            ->map(fn ($row) => ($claim = $claims->get($row['type'])?->get($row['id'])) !== null ? $row + [
+                'claim_id' => (int) $claim->id,
+                'claim_description' => $claim->description,
+                'claim_amount' => (float) $claim->amount,
+                'claim_date' => $claim->transaction_date,
+                'claim_matched_at' => $claim->matched_at,
+            ] : null)
+            ->filter()
+            ->values();
     }
 
     /**
