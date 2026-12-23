@@ -147,6 +147,7 @@ Route::middleware('auth')->group(function () {
 
     // Suppliers (includes vendors via type filter)
     Route::resource('suppliers', SupplierController::class);
+    Route::get('/suppliers/{supplier}/transactions', [SupplierController::class, 'transactions'])->name('suppliers.transactions');
 
     // Supplier quick-add (JSON, from the + button on the bill forms)
     Route::post('/suppliers/quick-store', [SupplierController::class, 'quickStore'])->name('suppliers.quick-store');

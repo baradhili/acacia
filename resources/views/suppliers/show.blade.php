@@ -69,6 +69,19 @@
         @endif
     </div>
 
+    <!-- Transactions -->
+    <div class="bg-white rounded-lg shadow p-6 mt-6">
+        <div class="flex justify-between items-center mb-4">
+            <h2 class="text-lg font-semibold text-gray-800">{{ __('suppliers.transactions.title') }}</h2>
+            @if($transactions->isNotEmpty())
+                <a href="{{ route('suppliers.transactions', $supplier) }}" class="text-sm text-indigo-600 hover:text-indigo-800">
+                    {{ __('suppliers.transactions.view_all') }}
+                </a>
+            @endif
+        </div>
+        @include('suppliers.partials.transactions-table')
+    </div>
+
     <!-- Documents -->
     <div class="bg-white rounded-lg shadow p-6 mt-6">
         <div class="flex justify-between items-center mb-4">
