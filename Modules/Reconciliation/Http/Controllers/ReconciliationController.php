@@ -147,7 +147,7 @@ class ReconciliationController extends Controller
             $transaction,
             null,
             50,
-            $search !== '' ? ['days' => 60, 'q' => $search] : ['days' => 14]
+            $search !== '' ? ['days' => config('reconciliation.search_window'), 'q' => $search] : ['days' => 14]
         );
 
         // EntityScope cannot resolve an entity-less account, so the

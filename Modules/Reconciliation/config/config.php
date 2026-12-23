@@ -17,5 +17,6 @@ return [
         // Account-keeping and transaction fees the bank charges.
         'bank_fees' => env('RECONCILIATION_BANK_FEES_ACCOUNT_CODE', 5950),
     ],
+    'search_window' => env('RECONCILIATION', 120),
 
 ];
