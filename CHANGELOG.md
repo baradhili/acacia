@@ -3,6 +3,20 @@
 All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [Unreleased] — 2026-12-23
+
+### Added — suppliers: per-supplier transactions from the supplier screens
+
+The supplier record held contact details and documents but nothing
+about the money: seeing a supplier's activity meant hand-filtering
+the bills and supplier-payments lists by supplier. The supplier view
+now carries a Transactions section listing that supplier's bills and
+payments together, newest first — in this cash-basis ERP the two are
+the complete supplier money trail (bills never post to the ledger;
+payments do), each row linking into the bill's or payment's own
+screen. A "view all" link opens a full paginated listing scoped to
+the supplier, also reachable per-row from the suppliers list.
+
 ## [Unreleased] — 2026-12-22
 
 ### Added — invoices: source time entries on the invoice screen
