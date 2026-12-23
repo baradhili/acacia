@@ -15,6 +15,14 @@ use Modules\Reconciliation\Models\BankTransaction;
  */
 class ReconciliationServiceProvider extends ServiceProvider
 {
+    public function register(): void
+    {
+        $this->mergeConfigFrom(
+            __DIR__.'/../config/config.php',
+            'reconciliation'
+        );
+    }
+
     public function boot(): void
     {
         $this->loadMigrationsFrom(__DIR__.'/../database/migrations');
