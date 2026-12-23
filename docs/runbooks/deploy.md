@@ -67,7 +67,11 @@ and a file it commits after the catch-up rsync stays behind in the
 legacy tree.
 3. **Finish by hand** (printed at the end): repoint the scheduler cron
    at `$DEPLOY_PATH/current`, retarget + restart any supervised queue
-   workers. nginx is untouched.
+   workers, and confirm the web user still has write access to
+   `shared/storage` — the storage copies run `rsync -a`, which drops
+   ACLs; with `DEPLOY_WEB_USER` set the takeover re-applies the grant
+   itself, without it apply the backup runbook's `setfacl` pattern.
+   nginx is untouched.
 
 Revert is always the two moves back (`mv` the new tree aside, `mv
 erp.legacy-<ts> erp`). Decommission the legacy tree once things have
@@ -82,8 +86,8 @@ bin/deploy init --env-from=/path/to/prod/.env [--from=/path/to/old/prod/root]
 ```
 
 - `--env-from` imports the **running server's real `.env`** into
-  `shared/.env` (mode 600). Never point it at a dev `.env` — prod's
-  database, mail and backup destinations are configured there.
+  `shared/.env` (mode 640 + web group). Never point it at a dev `.env` —
+  prod's database, mail and backup destinations are configured there.
 - `--from` (optional) rsyncs the old root's `storage/` and copies its
   `modules_statuses.json` into `shared/` — use it when adopting an
   existing tree so uploads and logs carry across. Without it, `init`
@@ -104,7 +108,9 @@ bin/deploy init --env-from=/path/to/prod/.env [--from=/path/to/old/prod/root]
      `$DEPLOY_PATH/current/artisan` so they follow releases after
      `artisan queue:restart`
   4. web-user write access to `shared/storage` if php-fpm runs as a
-     different user — the same `setfacl` pattern as the backup runbook
+     different user — set `DEPLOY_WEB_USER` (e.g. `www-data`) and every
+     deploy re-applies the ACL grant automatically; otherwise apply the
+     same `setfacl` pattern as the backup runbook by hand
 
 ### Adopting a running server into a fresh path (`init --from`)
 
@@ -149,7 +155,8 @@ What it does:
    shows): `artisan down` → `backups:run --force` **in the live
    release** (real data, real `.env` — the safety net before
    migrations; abort the deploy rather than migrate without it) →
-   `queue:restart` → `migrate --force` + `module:migrate --force` in
+   `queue:restart` → storage ACL re-grant when `DEPLOY_WEB_USER` is
+   set → `migrate --force` + `module:migrate --force` in
    the new release → `config/route/view:cache` → symlink flip →
    `artisan up` → `queue:restart` → optional `DEPLOY_FPM_RELOAD`.
 3. **Health check** on `APP_URL/up` (or `DEPLOY_HEALTH_URL`). If it
@@ -198,6 +205,7 @@ deploy; the current and previous releases are never pruned.
 | `DEPLOY_HEALTH_URL` | `APP_URL` from `shared/.env` | health-check base (`/up` is appended); `none` skips the check |
 | `DEPLOY_BACKUP`     | `1`         | `backups:run --force` before migrating               |
 | `DEPLOY_FPM_RELOAD` | —           | optional command after cutover (e.g. reload php-fpm) |
+| `DEPLOY_WEB_USER`   | —           | web user (e.g. `www-data`) re-granted ACL access to `shared/storage` after storage imports and deploy backups |
 
 PHP here is managed with **phpenv**. `bin/deploy` resolves the real
 binary behind the phpenv shim (a PATH shim in front of phpenv's own
@@ -214,6 +222,15 @@ point `DEPLOY_PHP_BIN` at the version prod's php-fpm runs.
   world-readable when the group can't be set). A cached config masks
   the problem because the key is baked into the cache file — it
   surfaces the moment the cache is cleared.
+- **Backups page reports the local destination inaccessible
+  ("Failed to open directory: Permission denied") after a takeover or
+  storage import:** the storage copies run `rsync -a`, which drops
+  POSIX ACLs — dirs the console user owns with tight modes (e.g.
+  `shared/storage/app/backups/<name>/`, 0770) then lock the web user
+  out. Set `DEPLOY_WEB_USER` so imports and deploys re-apply the
+  grant, and heal the tree now with the backup runbook's `setfacl`
+  pair (the archives themselves were fine — the page could not list
+  them).
 - **Module config reads null on prod (blank account codes, BAS label
   mappings gone):** the config cache was built without publishing
   module configs first. `mergeConfigFrom` is skipped under a warm

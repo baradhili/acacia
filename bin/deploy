@@ -123,6 +123,7 @@ CMD="${1:-help}"
 
 DEPLOY_PATH="" DEPLOY_REF="" DEPLOY_PHP_BIN="" DEPLOY_COMPOSER=""
 DEPLOY_KEEP="" DEPLOY_HEALTH_URL="" DEPLOY_BACKUP="" DEPLOY_FPM_RELOAD=""
+DEPLOY_WEB_USER=""
 STATE_DIR="" RELEASES_DIR="" SHARED_DIR="" CURRENT=""
 
 refresh_paths() { # deploy-root — (re)point the path globals at a root
@@ -152,6 +153,7 @@ load_conf() {
     DEPLOY_HEALTH_URL="${DEPLOY_HEALTH_URL:-}"
     DEPLOY_BACKUP="${DEPLOY_BACKUP:-1}"
     DEPLOY_FPM_RELOAD="${DEPLOY_FPM_RELOAD:-}"
+    DEPLOY_WEB_USER="${DEPLOY_WEB_USER:-}"
     # flag override (--no-backup) beats the config value
     DO_BACKUP="${DO_BACKUP:-$DEPLOY_BACKUP}"
     refresh_paths "$DEPLOY_PATH"
@@ -170,6 +172,33 @@ install_env() { # src dst
         chmod 644 "$2"
         warn "could not set group www-data on $2 — fell back to world-readable (php-fpm must read it)"
     fi
+}
+
+# Web and console users both write shared storage (the Backups page's
+# Run Now button vs deploy/scheduler backups), so each must keep access
+# to what the other created. The storage imports run `rsync -a`, which
+# drops POSIX ACLs and re-owns the copy to this script's user — with
+# the tight per-directory modes the backup disk uses, that locks the
+# web user out and the Backups page reports its destination
+# inaccessible. Re-grant the web user after every import or
+# console-user backup. Best-effort: entries the web user already owns
+# cannot be re-acl'd by this user (and need nothing — it already has
+# access), so a partial apply is fine; never fail a deploy over it.
+grant_storage_acls() {
+    [[ -n "$DEPLOY_WEB_USER" ]] || return 0
+    if ! command -v setfacl >/dev/null 2>&1; then
+        warn "setfacl not found — could not grant '$DEPLOY_WEB_USER' access to shared storage; if the web user is locked out, apply the ACL pair from docs/runbooks/backup-restore.md by hand"
+        return 0
+    fi
+    STEP="storage ACLs for web user ($DEPLOY_WEB_USER)"
+    if ! setfacl -R -m "u:$DEPLOY_WEB_USER:rwX" "$SHARED_DIR/storage" 2>/dev/null; then
+        warn "could not fully grant '$DEPLOY_WEB_USER' access to shared storage — entries owned by others are expected to fail and need nothing; if the web user is still locked out, run the setfacl pair as root per docs/runbooks/backup-restore.md"
+    fi
+    # Default ACLs so whatever either user creates next stays writable
+    # by both (new backup destination dirs, not the mode bits above).
+    find "$SHARED_DIR/storage" -type d \
+        -exec setfacl -m "d:u:$DEPLOY_WEB_USER:rwX" {} + 2>/dev/null || true
+    ok "shared storage: '$DEPLOY_WEB_USER' read/write via ACL"
 }
 
 # Resolve DEPLOY_PHP_BIN to the real binary behind any version-manager
@@ -527,6 +556,7 @@ cmd_init() {
             || cp "$REPO_ROOT/modules_statuses.json" "$SHARED_DIR/modules_statuses.json"
         ok "created empty shared storage (fresh install — no data imported)"
     fi
+    grant_storage_acls
 
     resolve_ref
     local new="$RELEASES_DIR/$(date '+%Y%m%d-%H%M%S')-$SHORT_SHA"
@@ -555,6 +585,12 @@ cmd_init() {
 }
 
 print_server_notes() {
+    local acl_note
+    if [[ -n "$DEPLOY_WEB_USER" ]]; then
+        acl_note="covered: DEPLOY_WEB_USER is set, so every deploy re-applies the '$DEPLOY_WEB_USER' ACL grant to $SHARED_DIR/storage."
+    else
+        acl_note="apply the ACL pattern from docs/runbooks/backup-restore.md to $SHARED_DIR/storage — or set DEPLOY_WEB_USER in deploy.conf and every deploy re-applies it."
+    fi
     cat <<EOF
 
 The script never edits the running server. Make these changes by hand:
@@ -570,9 +606,8 @@ The script never edits the running server. Make these changes by hand:
     workers follow releases after \`artisan queue:restart\`:
         command=php $CURRENT/artisan queue:work redis --sleep=3 --tries=3 --max-time=3600
 
- 4. web-user write access to shared storage (same ACL pattern as the
-    backup runbook, docs/runbooks/backup-restore.md) if php-fpm runs as
-    a different user than this script.
+ 4. web-user write access to shared storage, if php-fpm runs as a
+    different user than this script — $acl_note
 
  Rollback is always: bin/deploy rollback   (code only — data restores
  go through backups:restore, docs/runbooks/backup-restore.md).
@@ -655,6 +690,7 @@ cmd_takeover() {
     artisan "$DEPLOY_PATH" down || die "could not put the old tree into maintenance mode — nothing was touched"
     STEP="final storage catch-up copy"
     rsync -a "$DEPLOY_PATH/storage/" "$SHARED_DIR/storage/"
+    grant_storage_acls
     migrate_and_warm "$new"
     flip_current "$new"
 
@@ -691,6 +727,12 @@ cmd_takeover() {
 }
 
 takeover_notes() { # legacy-path
+    local acl_note
+    if [[ -n "$DEPLOY_WEB_USER" ]]; then
+        acl_note="the '$DEPLOY_WEB_USER' ACL grant was re-applied to $DEPLOY_PATH/shared/storage during the takeover, and every deploy re-applies it (DEPLOY_WEB_USER)"
+    else
+        acl_note="if php-fpm runs as another user (e.g. www-data), re-apply the ACL pattern from docs/runbooks/backup-restore.md to $DEPLOY_PATH/shared/storage so web writes work again — or set DEPLOY_WEB_USER in deploy.conf and deploys do it from here on"
+    fi
     cat <<EOF
 
 The old tree is preserved at $1 and nginx needed no change —
@@ -704,9 +746,7 @@ $DEPLOY_PATH/public is now a symlink to current/public. Finish by hand:
     $CURRENT/artisan and restart the group.
 
  3. storage write access — the shared-storage copies were made as this
-    script's user; if php-fpm runs as another user (e.g. www-data),
-    re-apply the ACL pattern from docs/runbooks/backup-restore.md to
-    $DEPLOY_PATH/shared/storage so web writes work again.
+    script's user; $acl_note.
 
  4. revert, if ever needed, is just the two moves back:
         mv $DEPLOY_PATH <somewhere> && mv $1 $DEPLOY_PATH
@@ -774,6 +814,7 @@ EOF
         STEP="drain queue workers"
         artisan "$CURRENT" queue:restart || true
     fi
+    grant_storage_acls
 
     migrate_and_warm "$new"
 

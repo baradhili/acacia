@@ -32,6 +32,15 @@ DEPLOY_KEEP=5
 # (1, default) or not (0). See docs/runbooks/backup-restore.md.
 DEPLOY_BACKUP=1
 
+# Web-server user (e.g. www-data) that must keep read/write access to
+# shared/storage — web and console users both write there, and the
+# storage imports run rsync -a, which drops the POSIX ACLs that keep
+# the web user in (symptom: the Backups page reports its destination
+# inaccessible, "Failed to open directory: Permission denied"). When
+# set, every import and deploy re-applies the ACL grant to
+# shared/storage (needs setfacl). Empty (default) skips the step.
+#DEPLOY_WEB_USER=www-data
+
 # Optional command run after cutover, e.g. reload php-fpm. Failure is
 # non-fatal — each release is a new realpath, so opcache usually
 # refreshes on its own.

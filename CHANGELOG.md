@@ -5,6 +5,23 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased] — 2026-12-23
 
+### Fixed — deploy: takeover left the Backups page locked out of its destination
+
+`takeover`/`init` import prod storage with `rsync -a`, which drops
+POSIX ACLs and re-owns the copy to the deploying user — so
+`shared/storage/app/backups/acacia` (0770, owner-only) stopped being
+listable by php-fpm's www-data the moment the releases layout went
+live, and the Backups page reported the local destination
+inaccessible ("Failed to open directory: Permission denied") while
+deploy-time `backups:run --force` kept writing fine as the console
+user, masking it. The release path in the error was a red herring —
+each release's `storage` is a symlink into `shared/`, exactly as
+designed. Imports and deploys now re-apply the web-user ACL grant to
+`shared/storage` (`DEPLOY_WEB_USER` in deploy.conf, e.g. www-data;
+best-effort, warning instead of failing), and the runbooks describe
+the manual `setfacl` pair for installs that keep it unset. A tree
+already locked out is healed by re-running that pair by hand.
+
 ### Fixed — reconciliation: cross-format card duplicates hid already-reconciled payments
 
 Matching a pending card line against `SPAY-2026-0026` failed as

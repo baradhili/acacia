@@ -62,6 +62,14 @@ BACKUP_PATH=/backups
 # as unreachable ("Failed to open directory: Permission denied"),
 # re-run the setfacl pair (with -R, as the owning user or root) on
 # {BACKUP_PATH} and the {name}/ directory inside it.
+#
+# Under the bin/deploy releases layout a default BACKUP_PATH resolves
+# into shared/storage through the release's storage symlink — the path
+# the page shows then starts with releases/<ts>-<sha>/, but the
+# archives live in shared/. Takeover/init import that storage with
+# rsync -a, which drops ACLs, so bin/deploy re-applies the grant
+# (DEPLOY_WEB_USER in deploy.conf) after every import and deploy
+# backup; the pair above remains the manual fix when it warns.
 
 # Offsite separation: configure the offsite destination from the
 # admin Backups page (S3 or SFTP; credentials are encrypted at rest,
