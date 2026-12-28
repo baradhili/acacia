@@ -15,6 +15,7 @@ use IFRS\Scopes\EntityScope;
 use IFRS\Transactions\JournalEntry;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Log;
+use Illuminate\Support\Facades\Schema;
 use Modules\Payroll\Models\AdvanceApplication;
 use Modules\Payroll\Models\Employee;
 use Modules\Payroll\Models\EmployeeAdvance;
@@ -381,15 +382,20 @@ class PayrollService
     /**
      * Add or refresh an employee's payslip on a draft run (one per
      * employee per run). The deduction is a post-tax recovery out of
-     * net pay (an advance being paid back, say) — it must leave net
-     * pay non-negative, or nothing is saved. The edit serialises
-     * against processing under the run's row lock, so a payslip can
-     * never change between process()'s sums and its journals.
+     * net pay — an advance being paid back — and needs no manual
+     * intervention: an unspecified deduction (null, the form's blank
+     * field) defaults to whatever the employee still owes on their
+     * advances, capped at net pay; an explicit amount (0 included —
+     * the escape hatch that postpones recovery to a later run) is
+     * used exactly as given. It must leave net pay non-negative, or
+     * nothing is saved. The edit serialises against processing under
+     * the run's row lock, so a payslip can never change between
+     * process()'s sums and its journals.
      */
     public function addPayslip(PayRun $run, Employee $employee, ?float $hours = null, ?float $grossOverride = null, ?float $deduction = null, ?string $notes = null): Payslip
     {
         return DB::transaction(function () use ($run, $employee, $hours, $grossOverride, $deduction, $notes) {
-            // The authoritative instance under its row lock — the
+            // The authoritative instance under its own row lock — the
             // outer status check alone could read a stale model while
             // process() commits.
             $run = PayRun::whereKey($run->id)->lockForUpdate()->firstOrFail();
@@ -398,7 +404,16 @@ class PayrollService
             }
 
             $figures = $this->computePayslip($employee, $run, $hours, $grossOverride);
-            $deduction = round(max(0.0, $deduction ?? 0.0), 2);
+
+            $deductionAuto = $deduction === null;
+            if ($deductionAuto) {
+                // The auto default caps at net pay — the remainder of
+                // a larger debt waits for the next run. An explicit
+                // amount never caps silently: an over-deduction must
+                // refuse below, not quietly under-recover.
+                $deduction = min($this->outstandingAdvanceTotal($run, $employee), $figures['net_pay']);
+            }
+            $deduction = round(max(0.0, $deduction), 2);
             $figures['net_pay'] = round($figures['net_pay'] - $deduction, 2);
 
             if ($figures['net_pay'] < 0) {
@@ -413,12 +428,61 @@ class PayrollService
                 ['pay_run_id' => $run->id, 'employee_id' => $employee->id],
                 $figures + [
                     'deduction' => $deduction,
+                    // Auto deductions are revalidated at processing
+                    // (an advance recorded since this payslip was
+                    // built still lands); explicit ones never are.
+                    'deduction_auto' => $deductionAuto,
                     'is_closely_linked' => (bool) $employee->is_closely_linked,
                     'is_personal_services' => (bool) $employee->is_personal_services,
                     'notes' => $notes,
                 ],
             );
         });
+    }
+
+    /**
+     * Re-derive every auto-deducting payslip's deduction from the
+     * employee's current outstanding advances, capped at the
+     * payslip's own net — called under process()'s locks so a debt
+     * recorded after the payslip was built still lands on the run.
+     * Payslips whose figure is unchanged are left untouched.
+     */
+    protected function refreshAutoDeductions(PayRun $run): void
+    {
+        foreach ($run->payslips()->where('deduction_auto', true)->get() as $payslip) {
+            $net = round((float) $payslip->gross - (float) $payslip->payg_withheld, 2);
+            $deduction = round(min($this->outstandingAdvanceTotal($run, $payslip->employee), $net), 2);
+
+            if (abs($deduction - (float) $payslip->deduction) < 0.005) {
+                continue;
+            }
+
+            $payslip->forceFill([
+                'deduction' => $deduction,
+                'net_pay' => round($net - $deduction, 2),
+            ])->save();
+        }
+    }
+
+    /**
+     * What the employee still owes on their advances, for the
+     * unspecified-deduction default. The advance storage can lag a
+     * migration behind the code — nothing is owed then. Any other
+     * failure propagates: masking it as "nothing owed" would
+     * silently skip recoveries.
+     */
+    protected function outstandingAdvanceTotal(PayRun $run, Employee $employee): float
+    {
+        if (! Schema::hasTable('employee_advances')) {
+            return 0.0;
+        }
+
+        return round((float) EmployeeAdvance::query()
+            ->where('entity_id', $run->entity_id)
+            ->where('employee_id', $employee->id)
+            ->outstanding()
+            ->get()
+            ->sum(fn (EmployeeAdvance $advance) => $advance->outstandingAmount()), 2);
     }
 
     /**
@@ -463,6 +527,14 @@ class PayrollService
                 ->whereKey($entity->id)
                 ->lockForUpdate()
                 ->first();
+
+            // An advance recorded after a payslip was built still
+            // flows onto the run: the auto deductions are re-derived
+            // here, under the locks and before the sums, so the
+            // journals, the allocations and the stamp all see the one
+            // refreshed snapshot. Explicit amounts (0 included — the
+            // deliberate postponement) are never adjusted.
+            $this->refreshAutoDeductions($current);
 
             // The posting figures are summed under the locks, not
             // before the transaction: a draft edit committing early

@@ -5,6 +5,25 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased] — 2026-12-28
 
+### Changed — pay runs: advance recoveries land automatically, and seeded payslips are editable
+
+Recording an employee advance from the bank feed and then building
+the pay run still needed two manual steps the run screen could not
+express: the deduction field existed only on the add-payslip form,
+and that form hid everyone already on the run — so a seeded payslip
+(Bret's quarterly PSI run, say) could not gain a deduction without
+the remove/re-add dance. A payslip's unspecified deduction now
+defaults to whatever the employee still owes on their advances,
+capped at net pay (the remainder waits for the next run) — the
+recorded debt flows onto the run's payslips with no intervention,
+and the auto ones are re-derived under processing's locks, so an
+advance recorded after a payslip was built still lands when the run
+processes. An explicit amount is used exactly as given (0 is the
+deliberate postponement, honoured through processing; more than net
+still refuses), and the add form now offers every active payee,
+labelling the ones on the run — resubmitting one refreshes their
+payslip, so an explicit deduction lands with a single resubmit.
+
 ### Added — employee advances: a personal spend on the business account, recovered from the next pay run
 
 An employee's personal card spend landing on the company account had

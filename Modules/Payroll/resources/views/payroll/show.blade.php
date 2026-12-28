@@ -146,6 +146,9 @@
                                 ({{ $employee->payment_basis === 'salary'
                                     ? '$'.number_format((float) $employee->annual_salary, 0).' / year'
                                     : ($employee->hourly_rate !== null ? '$'.rtrim(rtrim(number_format((float) $employee->hourly_rate, 4), '0'), '.').'/hr' : 'no rate') }})
+                                @if($run->payslips->pluck('employee_id')->contains($employee->id))
+                                    — {{ __('payroll.runs.on_run_option') }}
+                                @endif
                             </option>
                         @endforeach
                     </select>
@@ -179,7 +182,7 @@
             </form>
         @else
             <p class="text-sm text-gray-500">
-                Every active staff member is already on this run.
+                {{ __('payroll.runs.no_staff') }}
             </p>
         @endif
     @else
