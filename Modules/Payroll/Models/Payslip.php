@@ -8,7 +8,9 @@ use Illuminate\Database\Eloquent\Relations\BelongsTo;
 /**
  * One employee's pay within a run: gross (hours × rate, salary
  * apportioned, or an override), PAYG withheld per their ATO scale,
- * super on ordinary earnings, and the net paid. The closely-linked
+ * super on ordinary earnings, and the net paid — net already net of
+ * any deduction (a post-tax recovery such as an advance being paid
+ * back; gross, PAYG and super are untouched by it). The closely-linked
  * and personal-services markers are snapshotted from the employee so
  * a processed run keeps showing what was flagged when it was paid.
  */
@@ -21,6 +23,7 @@ class Payslip extends Model
         'gross',
         'payg_withheld',
         'super',
+        'deduction',
         'net_pay',
         'is_closely_linked',
         'is_personal_services',
@@ -32,6 +35,7 @@ class Payslip extends Model
         'gross' => 'decimal:2',
         'payg_withheld' => 'decimal:2',
         'super' => 'decimal:2',
+        'deduction' => 'decimal:2',
         'net_pay' => 'decimal:2',
         'is_closely_linked' => 'boolean',
         'is_personal_services' => 'boolean',

@@ -67,4 +67,22 @@ return [
             'quarterly' => 'Quarterly',
         ],
     ],
+
+    // The pay run screen — new strings only (the screen's legacy
+    // labels stay hard-coded until the screen converts wholesale).
+    'runs' => [
+        'deduction' => 'Deduction',
+        'deduction_label' => 'Deduction (advance recovery)',
+        'deduction_placeholder' => 'post-tax, out of net pay',
+        'outstanding_advances' => 'Outstanding advances: :list. A deduction on the payslip recovers them.',
+        'advance_summary' => ':name owes :amount',
+        'error_deduction_net' => 'The deduction exceeds net pay — a payslip cannot pay out negative net.',
+        'error_foreign_payslip' => 'That payslip belongs to a different pay run.',
+        'error_stale_cycle' => 'This pay run was reprocessed since you loaded it — review the current run and reverse again.',
+    ],
+
+    // The employee master-data screens — new strings only.
+    'employees' => [
+        'error_advance_delete' => 'This payee has an outstanding advance to pay back — recover it from a pay run (or record its repayment) before deleting.',
+    ],
 ];

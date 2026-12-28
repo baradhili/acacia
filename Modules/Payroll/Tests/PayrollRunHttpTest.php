@@ -11,6 +11,7 @@ use IFRS\Models\Account;
 use IFRS\Models\Entity;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Modules\Payroll\Models\Employee;
+use Modules\Payroll\Models\EmployeeAdvance;
 use Modules\Payroll\Models\PayRun;
 use Spatie\Permission\Models\Role;
 use Tests\TestCase;
@@ -142,6 +143,88 @@ class PayrollRunHttpTest extends TestCase
         foreach ([5100, 5150, 2210, 2220, 320] as $code) {
             $this->assertEquals(0.0, $this->balance($code));
         }
+    }
+
+    public function test_a_deduction_over_http_recovers_the_advance(): void
+    {
+        // The advance recorded from the reconciliation screen (its own
+        // test suite covers that side); here the pay run shows the
+        // outstanding debt, the deduction comes in over the add form,
+        // and processing clears both the books and the advance.
+        $jane = $this->employee();
+        $advance = EmployeeAdvance::create([
+            'entity_id' => $this->entity->id,
+            'employee_id' => $jane->id,
+            'amount' => 11.50,
+            'description' => 'Personal card spend',
+        ]);
+
+        $this->actingAs($this->admin())
+            ->post('/payroll/runs', [
+                'frequency' => 'fortnightly',
+                'period_start' => '2026-09-01',
+                'period_end' => '2026-09-14',
+                'payment_date' => '2026-09-15',
+            ])
+            ->assertRedirect();
+
+        $run = PayRun::firstOrFail();
+
+        $this->actingAs($this->admin())
+            ->get("/payroll/runs/{$run->id}")
+            ->assertOk()
+            ->assertSee(__('payroll.runs.outstanding_advances', [
+                'list' => __('payroll.runs.advance_summary', ['name' => 'Jane Worker', 'amount' => '$11.50']),
+            ]), false);
+
+        $this->actingAs($this->admin())
+            ->post("/payroll/runs/{$run->id}/payslips", [
+                'employee_id' => $jane->id,
+                'hours' => 76,
+                'deduction' => 11.50,
+            ])
+            ->assertRedirect()
+            ->assertSessionHas('success');
+
+        $payslip = $run->payslips()->first();
+        $this->assertEquals(11.50, (float) $payslip->deduction);
+        $this->assertEquals(2934.50, (float) $payslip->net_pay);
+
+        $this->actingAs($this->admin())
+            ->post("/payroll/runs/{$run->id}/process")
+            ->assertRedirect()
+            ->assertSessionHas('success');
+
+        $this->assertEquals(-11.50, $this->balance(470));
+        $this->assertEquals(-2934.50, $this->balance(320));
+        $this->assertFalse($advance->refresh()->isOutstanding());
+    }
+
+    public function test_a_payslip_cannot_be_removed_through_another_run(): void
+    {
+        // The route's {run}/{payslip} pairing is not enforced by
+        // binding — a wrong-parent delete would cascade away another
+        // run's advance applications without releasing their
+        // recoveries. Refuse it.
+        $runA = $this->draftRunWithPayslip();
+        $payslip = $runA->payslips()->first();
+
+        $this->actingAs($this->admin())
+            ->post('/payroll/runs', [
+                'frequency' => 'fortnightly',
+                'period_start' => '2026-09-15',
+                'period_end' => '2026-09-28',
+                'payment_date' => '2026-09-29',
+            ])
+            ->assertRedirect();
+        $runB = PayRun::orderByDesc('id')->first();
+
+        $this->actingAs($this->admin())
+            ->delete("/payroll/runs/{$runB->id}/payslips/{$payslip->id}")
+            ->assertRedirect()
+            ->assertSessionHas('error');
+
+        $this->assertNotNull($payslip->fresh());
     }
 
     public function test_payslips_leave_draft_runs_only(): void

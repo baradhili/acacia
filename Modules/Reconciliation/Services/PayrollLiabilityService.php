@@ -51,6 +51,14 @@ class PayrollLiabilityService
     /** Journal (and idempotency) reference prefix, the XFER precedent. */
     public const REFERENCE_PREFIX = 'PAYSET-';
 
+    /**
+     * The sibling recorders' journal prefixes keyed to the same bank
+     * line id — a line they already recorded refuses here, so a
+     * re-classification after an unmatch can never move the bank
+     * twice.
+     */
+    protected const FOREIGN_PREFIXES = ['XFER-', 'BANKCHG-', 'EMPADV-'];
+
     /** The payroll config keys whose accounts can be settled here. */
     protected const SETTLABLE_KEYS = ['payg_withholding', 'super_payable'];
 
@@ -194,6 +202,17 @@ class PayrollLiabilityService
 
             $journal = null;
             if ($leg === null) {
+                // A sibling recorder may hold the journal instead: the
+                // same unmatch leaves an advance, charge or transfer
+                // alive, and settling over it would move the bank
+                // twice. Reverse that journal first.
+                ForeignRecorderGuard::assert(
+                    $entity, $line, self::FOREIGN_PREFIXES,
+                    fn (string $reference) => new \InvalidArgumentException(
+                        __('reconciliation.settlement.error_recorded_elsewhere', ['reference' => $reference])
+                    ),
+                );
+
                 IfrsPosting::ensureReportingPeriod($date, $entity);
 
                 // Settling: Dr payable (main) / Cr bank. Refunding: the

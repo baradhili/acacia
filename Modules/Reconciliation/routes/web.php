@@ -22,6 +22,11 @@ Route::middleware(['web', 'auth'])->group(function () {
     Route::post('/reconciliation/transactions/{transaction}/transfer', [ModuleController::class, 'storeTransfer'])->name('reconciliation.transfer');
     Route::post('/reconciliation/transfer-journals/reverse', [ModuleController::class, 'reverseTransfer'])->name('reconciliation.transfers.reverse');
     Route::post('/reconciliation/transactions/{transaction}/settle-payroll', [ModuleController::class, 'storeSettlement'])->name('reconciliation.settle-payroll');
+    // Role-gated above its siblings: this one creates a named staff
+    // debt in Payroll's books — employee data the Payroll module
+    // guards behind admin/accountant everywhere else.
+    Route::post('/reconciliation/transactions/{transaction}/employee-advance', [ModuleController::class, 'storeEmployeeAdvance'])
+        ->middleware('role:admin|accountant')->name('reconciliation.employee-advance');
     Route::post('/reconciliation/transactions/{transaction}/bank-charge', [ModuleController::class, 'storeBankCharge'])->name('reconciliation.bank-charge');
     Route::post('/reconciliation/transactions/{transaction}/unmatch', [ModuleController::class, 'unmatch'])->name('reconciliation.unmatch');
     Route::post('/reconciliation/transactions/{transaction}/ignore', [ModuleController::class, 'ignore'])->name('reconciliation.ignore');

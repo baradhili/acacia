@@ -10,6 +10,7 @@ use Illuminate\Http\Request;
 use Modules\Reconciliation\Models\BankTransaction;
 use Modules\Reconciliation\Services\BankChargeService;
 use Modules\Reconciliation\Services\BankTransferService;
+use Modules\Reconciliation\Services\EmployeeAdvanceService;
 use Modules\Reconciliation\Services\PayrollLiabilityService;
 use Modules\Reconciliation\Services\ReconciliationService;
 use Modules\Reconciliation\Services\StatementImportService;
@@ -28,6 +29,7 @@ class ReconciliationController extends Controller
         private StatementImportService $statementImport,
         private PayrollLiabilityService $payrollLiabilities,
         private BankChargeService $bankCharges,
+        private EmployeeAdvanceService $employeeAdvances,
     ) {}
 
     public function index()
@@ -203,6 +205,14 @@ class ReconciliationController extends Controller
             ? $this->payrollLiabilities->settlablePayables($entity)
             : collect();
 
+        // Employee-advance card: the staff an advance could belong
+        // to, for the roles the posting route admits (the Payroll
+        // data this reads is admin/accountant everywhere else) —
+        // empty when Payroll is disabled (the card hides with it).
+        $employees = $request->user()?->hasAnyRole('admin', 'accountant')
+            ? $this->employeeAdvances->employees($entity)
+            : collect();
+
         return view('reconciliation.match', compact(
             'transaction',
             'candidates',
@@ -212,6 +222,7 @@ class ReconciliationController extends Controller
             'browseDays',
             'bankAccounts',
             'payableAccounts',
+            'employees',
         ));
     }
 
@@ -253,6 +264,45 @@ class ReconciliationController extends Controller
 
         return redirect()->route('reconciliation.index')
             ->with('success', __('reconciliation.settlement.posted'));
+    }
+
+    /**
+     * Record a pending money-out bank line as an employee advance —
+     * a personal spend the business account paid, now a debt the
+     * employee owes (Dr Employee Advances / Cr bank), dated the line's
+     * date and matched to the journal's bank leg. A pay run's payslip
+     * deduction recovers it.
+     */
+    public function storeEmployeeAdvance(Request $request, BankTransaction $transaction)
+    {
+        // No exists rule on employee_id: the employees table belongs
+        // to the Payroll module and may not exist — the service's
+        // class-guarded lookup both finds and refuses.
+        $validated = $request->validate([
+            'employee_id' => ['required', 'integer'],
+            'bank_account_id' => ['required', 'integer', 'exists:ifrs_accounts,id'],
+            'notes' => ['nullable', 'string', 'max:500'],
+        ]);
+
+        try {
+            $this->employeeAdvances->record(
+                $transaction,
+                (int) $validated['bank_account_id'],
+                (int) $validated['employee_id'],
+                $validated['notes'] ?? null,
+            );
+        } catch (\InvalidArgumentException $e) {
+            return back()->withInput()
+                ->with('error', $e->getMessage());
+        } catch (\Throwable $e) {
+            report($e);
+
+            return back()->withInput()
+                ->with('error', __('reconciliation.action_failed'));
+        }
+
+        return redirect()->route('reconciliation.index')
+            ->with('success', __('reconciliation.advance.posted'));
     }
 
     /**

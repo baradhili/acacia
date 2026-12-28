@@ -13,7 +13,9 @@ use Database\Seeders\IFRSSeeder;
 use IFRS\Models\Account;
 use IFRS\Models\Entity;
 use Illuminate\Foundation\Testing\RefreshDatabase;
+use Modules\Payroll\Models\AdvanceApplication;
 use Modules\Payroll\Models\Employee;
+use Modules\Payroll\Models\EmployeeAdvance;
 use Modules\Payroll\Models\PayRun;
 use Modules\Payroll\Observers\UserObserver;
 use Modules\Payroll\Services\PayrollService;
@@ -433,6 +435,287 @@ class PayrollTest extends TestCase
 
         $this->assertTrue($run->refresh()->isProcessed());
         $this->assertNotNull($run->ifrs_transaction_id);
+    }
+
+    public function test_a_deduction_reduces_net_pay_and_clears_the_advance(): void
+    {
+        // Jane's personal card spend landed on the business account:
+        // an $11.50 advance she owes back. The next run deducts it
+        // post-tax — gross, PAYG and super untouched — so the bank
+        // moves $11.50 less and Employee Advances clears.
+        $jane = $this->employee();
+        EmployeeAdvance::create([
+            'entity_id' => $this->entity->id,
+            'employee_id' => $jane->id,
+            'amount' => 11.50,
+            'description' => 'Personal card spend',
+        ]);
+
+        $run = $this->payroll->createRun([
+            'frequency' => 'fortnightly',
+            'period_start' => '2026-09-01',
+            'period_end' => '2026-09-14',
+            'payment_date' => '2026-09-15',
+        ]);
+        $this->payroll->addPayslip($run, $jane, 76, null, 11.50);
+
+        $payslip = $run->payslips()->first();
+        $this->assertEquals(3800.0, (float) $payslip->gross);
+        $this->assertEquals(854.0, (float) $payslip->payg_withheld);
+        $this->assertEquals(11.50, (float) $payslip->deduction);
+        $this->assertEquals(2934.50, (float) $payslip->net_pay);
+
+        $this->payroll->process($run);
+
+        // The accrual credits Employee Advances with the deduction;
+        // the advance against it came in via the reconciliation screen
+        // in the real flow, so 470 shows the recovery leg alone here.
+        $this->assertEquals(3800.0, $this->balance(5100));
+        $this->assertEquals(456.0, $this->balance(5150));
+        $this->assertEquals(-854.0, $this->balance(2210));
+        $this->assertEquals(0.0, $this->balance(2235));
+        $this->assertEquals(-11.50, $this->balance(470));
+        $this->assertEquals(-2934.50, $this->balance(320));
+
+        $advance = EmployeeAdvance::firstOrFail();
+        $this->assertFalse($advance->isOutstanding());
+        $this->assertEquals(11.50, (float) $advance->recovered_amount);
+    }
+
+    public function test_a_deduction_above_net_pay_refuses_and_posts_nothing(): void
+    {
+        $jane = $this->employee();
+        $run = $this->payroll->createRun([
+            'frequency' => 'fortnightly',
+            'period_start' => '2026-09-01',
+            'period_end' => '2026-09-14',
+            'payment_date' => '2026-09-15',
+        ]);
+
+        try {
+            $this->payroll->addPayslip($run, $jane, 76, null, 2946.01);
+            $this->fail('A deduction above net pay must refuse.');
+        } catch (\InvalidArgumentException $e) {
+            $this->assertStringContainsString('exceeds net pay', $e->getMessage());
+        }
+
+        $this->assertCount(0, $run->payslips()->get());
+    }
+
+    public function test_a_partial_deduction_recovers_across_runs_and_reversing_gives_it_back(): void
+    {
+        // A $50 advance recovered $11.50 at a time: each run applies
+        // its deduction to the running recovered_amount, and reversing
+        // a run gives exactly that run's applications back —
+        // outstanding stays truthful throughout.
+        $jane = $this->employee();
+        EmployeeAdvance::create([
+            'entity_id' => $this->entity->id,
+            'employee_id' => $jane->id,
+            'amount' => 50.00,
+            'description' => 'Personal card spend',
+        ]);
+
+        $first = $this->payroll->createRun([
+            'frequency' => 'fortnightly',
+            'period_start' => '2026-09-01',
+            'period_end' => '2026-09-14',
+            'payment_date' => '2026-09-15',
+        ]);
+        $this->payroll->addPayslip($first, $jane, 76, null, 11.50);
+        $this->payroll->process($first);
+
+        $advance = EmployeeAdvance::firstOrFail();
+        $this->assertTrue($advance->isOutstanding());
+        $this->assertEquals(38.50, $advance->outstandingAmount());
+        $this->assertSame(1, AdvanceApplication::count());
+        $this->assertEquals(11.50, (float) AdvanceApplication::first()->amount);
+
+        $second = $this->payroll->createRun([
+            'frequency' => 'fortnightly',
+            'period_start' => '2026-09-15',
+            'period_end' => '2026-09-28',
+            'payment_date' => '2026-09-29',
+        ]);
+        $this->payroll->addPayslip($second, $jane, 76, null, 38.50);
+        $this->payroll->process($second);
+
+        $this->assertFalse($advance->refresh()->isOutstanding());
+
+        $this->payroll->reverse($second);
+
+        $this->assertTrue($advance->refresh()->isOutstanding());
+        $this->assertEquals(38.50, $advance->outstandingAmount());
+        $this->assertSame(1, AdvanceApplication::count());
+    }
+
+    public function test_reversing_releases_only_what_the_run_actually_allocated(): void
+    {
+        // A hand-typed deduction with no advance behind it, then a
+        // later run recovering the real advance: reversing the first
+        // must not strip the second's recovery — the release is the
+        // recorded applications, never the payslip's whole deduction.
+        $jane = $this->employee();
+        $first = $this->payroll->createRun([
+            'frequency' => 'fortnightly',
+            'period_start' => '2026-09-01',
+            'period_end' => '2026-09-14',
+            'payment_date' => '2026-09-15',
+        ]);
+        $this->payroll->addPayslip($first, $jane, 76, null, 100.00);
+        $this->payroll->process($first);
+
+        EmployeeAdvance::create([
+            'entity_id' => $this->entity->id,
+            'employee_id' => $jane->id,
+            'amount' => 100.00,
+            'description' => 'Personal card spend',
+        ]);
+
+        $second = $this->payroll->createRun([
+            'frequency' => 'fortnightly',
+            'period_start' => '2026-09-15',
+            'period_end' => '2026-09-28',
+            'payment_date' => '2026-09-29',
+        ]);
+        $this->payroll->addPayslip($second, $jane, 76, null, 100.00);
+        $this->payroll->process($second);
+
+        $advance = EmployeeAdvance::firstOrFail();
+        $this->assertFalse($advance->isOutstanding());
+        $this->assertSame(1, AdvanceApplication::count());
+
+        $this->payroll->reverse($first);
+
+        // The first run allocated nothing — the second's recovery
+        // survives it whole.
+        $this->assertFalse($advance->refresh()->isOutstanding());
+        $this->assertSame(1, AdvanceApplication::count());
+
+        $this->payroll->reverse($second);
+
+        $this->assertTrue($advance->refresh()->isOutstanding());
+        $this->assertSame(0, AdvanceApplication::count());
+    }
+
+    public function test_a_deduction_absorbing_the_whole_net_posts_no_payment_journal(): void
+    {
+        // The deduction takes the entire net: nothing leaves the
+        // bank, so no payment journal exists to post (a zero-leg
+        // journal cannot), and the run carries a null payment
+        // transaction id.
+        $jane = $this->employee();
+        EmployeeAdvance::create([
+            'entity_id' => $this->entity->id,
+            'employee_id' => $jane->id,
+            'amount' => 2946.00,
+            'description' => 'Personal card spend',
+        ]);
+
+        $run = $this->payroll->createRun([
+            'frequency' => 'fortnightly',
+            'period_start' => '2026-09-01',
+            'period_end' => '2026-09-14',
+            'payment_date' => '2026-09-15',
+        ]);
+        $this->payroll->addPayslip($run, $jane, 76, null, 2946.00);
+
+        $this->payroll->process($run);
+
+        $this->assertEquals(0.0, (float) $run->payslips()->first()->net_pay);
+        $this->assertNull($run->ifrs_payment_transaction_id);
+        $this->assertEquals(3800.0, $this->balance(5100));
+        $this->assertEquals(-854.0, $this->balance(2210));
+        $this->assertEquals(0.0, $this->balance(2235));
+        $this->assertEquals(-2946.0, $this->balance(470));
+        $this->assertEquals(0.0, $this->balance(320));
+
+        // And the reversal mirrors what was posted.
+        $this->payroll->reverse($run);
+        foreach ([5100, 2210, 470, 320] as $code) {
+            $this->assertEquals(0.0, $this->balance($code));
+        }
+    }
+
+    public function test_an_employee_with_an_advance_refuses_deletion(): void
+    {
+        // The advance is a live debt the books carry — deleting the
+        // payee would retire it silently (the FK restricts; this is
+        // the message the restriction deserves).
+        $jane = $this->employee();
+        EmployeeAdvance::create([
+            'entity_id' => $this->entity->id,
+            'employee_id' => $jane->id,
+            'amount' => 11.50,
+            'description' => 'Personal card spend',
+        ]);
+
+        $this->actingAs($this->admin())
+            ->delete(route('payroll.employees.destroy', $jane))
+            ->assertRedirect()
+            ->assertSessionHas('error');
+
+        $this->assertNotNull($jane->fresh());
+    }
+
+    public function test_recovery_credits_the_advances_own_account_not_the_configured_one(): void
+    {
+        // The advance pinned the receivable it posted to; a later
+        // config change (or a hand-migrated chart) must not strand
+        // it: the recovery credits the stored account, and the
+        // currently configured one is not touched.
+        $jane = $this->employee();
+        $legacy = Account::create([
+            'name' => 'Legacy Advances',
+            'account_type' => Account::RECEIVABLE,
+            'code' => 475,
+            'currency_id' => $this->entity->currency_id,
+            'entity_id' => $this->entity->id,
+        ]);
+        EmployeeAdvance::create([
+            'entity_id' => $this->entity->id,
+            'employee_id' => $jane->id,
+            'amount' => 11.50,
+            'description' => 'Personal card spend',
+            'ifrs_account_id' => $legacy->id,
+        ]);
+
+        $run = $this->payroll->createRun([
+            'frequency' => 'fortnightly',
+            'period_start' => '2026-09-01',
+            'period_end' => '2026-09-14',
+            'payment_date' => '2026-09-15',
+        ]);
+        $this->payroll->addPayslip($run, $jane, 76, null, 11.50);
+        $this->payroll->process($run);
+
+        $this->assertEquals(-11.50, $this->balance(475));
+        $this->assertEquals(0.0, $this->balance(470));
+        $this->assertFalse(EmployeeAdvance::firstOrFail()->refresh()->isOutstanding());
+    }
+
+    public function test_a_stale_reversal_target_refuses(): void
+    {
+        // The reverse decision was made about a processing instance;
+        // when the run was reprocessed since (the expected processed_at
+        // no longer matches), the reversal refuses instead of undoing
+        // journals the decision never saw.
+        $jane = $this->employee();
+        $run = $this->runWithPayslip($jane);
+        $this->payroll->process($run);
+
+        try {
+            $this->payroll->reverse($run, 999999);
+            $this->fail('A stale reversal target must refuse.');
+        } catch (\InvalidArgumentException $e) {
+            $this->assertSame(__('payroll.runs.error_stale_cycle'), $e->getMessage());
+        }
+
+        $this->assertTrue($run->refresh()->isProcessed());
+
+        // The current cycle's own accrual id reverses fine.
+        $this->payroll->reverse($run, (int) $run->ifrs_transaction_id);
+        $this->assertFalse($run->refresh()->isProcessed());
     }
 
     public function test_reversing_a_run_restores_the_balances(): void

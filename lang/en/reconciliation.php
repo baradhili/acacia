@@ -101,6 +101,7 @@ return [
         'fee_submit' => 'Post fees and match',
         'interest_submit' => 'Post interest and match',
         'posted' => 'Bank charge posted and matched — the books now hold the movement.',
+        'error_recorded_elsewhere' => 'This line already has a recorded journal (:reference — unmatching does not remove it). Reverse that journal first, or match the line back to it.',
     ],
 
     'transfer' => [
@@ -123,6 +124,7 @@ return [
         'reverse' => 'Reverse',
         'reverse_confirm' => 'Reverse this transfer journal? A mirror entry undoes it in the books, and any bank line matched to it returns to pending so the movement can be recorded again.',
         'reversed' => 'Transfer journal reversed — the books no longer hold the movement; the bank line is pending again.',
+        'error_recorded_elsewhere' => 'This line already has a recorded journal (:reference — unmatching does not remove it). Reverse that journal first, or match the line back to it.',
     ],
 
     'settlement' => [
@@ -140,6 +142,37 @@ return [
         'refund_intro' => 'For money coming back from the ATO or a super fund — an over-remitted instalment returned. The journal (Dr bank / Cr the liability) is dated the bank line\'s date and this line matches to it, restoring the liability — never Funds Introduced equity.',
         'refund_bank_account' => 'Into bank account',
         'refund_submit' => 'Post refund and match',
+        'error_recorded_elsewhere' => 'This line already has a recorded journal (:reference — unmatching does not remove it). Reverse that journal first, or match the line back to it.',
+    ],
+
+    // The employee-advance card on the match screen: a personal spend
+    // the business account paid, booked as a debt the staff member
+    // owes and recovered from their next pay run.
+    'advance' => [
+        'title' => 'Record as an employee advance',
+        'intro' => 'For a personal spend that landed on the business account — money the employee now owes. The journal (Dr Employee Advances / Cr bank) is dated the bank line\'s date and this line matches to it; the pay run screen shows the outstanding balance, and a payslip deduction on the next run recovers it.',
+        'employee' => 'Employee',
+        'bank_account' => 'From bank account',
+        'notes' => 'Notes (optional)',
+        'notes_placeholder' => 'e.g. personal card spend 6 Oct — recovering next pay run',
+        'submit' => 'Post advance and match',
+        'posted' => 'Advance posted and matched — the debt shows on the next pay run, recovered by a payslip deduction.',
+
+        // Refusals the controller flashes onto the match screen.
+        'error_pending' => 'Only a pending bank line can record an employee advance.',
+        'error_debit' => 'Only a money-out line can record an employee advance — money the bank paid out on the employee\'s behalf.',
+        'error_payroll' => 'The Payroll module (and its advance storage) is required to track employee advances.',
+        'error_entity' => 'No IFRS entity is configured.',
+        'error_currency' => 'The line is in :line but the books are kept in :books — advance journals only post in the entity\'s currency.',
+        'error_amount' => 'The line has no amount to record.',
+        'error_bank_account' => 'Pick a bank account from the chart of accounts.',
+        'error_employee' => 'Pick an employee from this entity\'s payroll.',
+        'error_locked' => 'The advance date falls in a locked period (:date).',
+        'error_closed' => 'The advance date falls in a closed financial year (:date).',
+        'error_bank_leg' => 'The advance journal posted without a bank leg — nothing to reconcile against.',
+        'error_own_account' => 'This line already posted an advance journal (unmatching does not remove it) — match to its own bank account, or reverse the journal first.',
+        'error_recorded_elsewhere' => 'This line already has a recorded journal (:reference — unmatching does not remove it). Reverse that journal first, or match the line back to it.',
+        'error_reassignment' => 'This line\'s advance already belongs to :name, and a recorded debt cannot be re-assigned from the match screen — re-record it under their name.',
     ],
 
 ];

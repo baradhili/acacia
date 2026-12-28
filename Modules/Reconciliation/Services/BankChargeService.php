@@ -38,6 +38,15 @@ class BankChargeService
     /** Journal (and idempotency) reference prefix, the XFER/PAYSET precedent. */
     public const REFERENCE_PREFIX = 'BANKCHG-';
 
+    /**
+     * The sibling recorders' journal prefixes keyed to the same bank
+     * line id — a line they already recorded refuses here, so a
+     * re-classification after an unmatch can never move the bank
+     * twice (an advance line recorded over as fees would leave the
+     * debt outstanding AND the bank moved again).
+     */
+    protected const FOREIGN_PREFIXES = ['XFER-', 'PAYSET-', 'EMPADV-'];
+
     public function __construct(protected PeriodLockService $locks) {}
 
     /**
@@ -134,6 +143,16 @@ class BankChargeService
 
             $journal = null;
             if ($leg === null) {
+                // A sibling recorder may hold the journal instead —
+                // recording a charge over it would move the bank
+                // twice. Reverse that journal first.
+                ForeignRecorderGuard::assert(
+                    $entity, $line, self::FOREIGN_PREFIXES,
+                    fn (string $reference) => new \InvalidArgumentException(
+                        __('reconciliation.interest_fees.error_recorded_elsewhere', ['reference' => $reference])
+                    ),
+                );
+
                 IfrsPosting::ensureReportingPeriod($date, $entity);
 
                 $accounts = $this->accounts($entity);
