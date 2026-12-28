@@ -54,6 +54,14 @@ class BankTransferService
 
     public const FUNDS_WITHDRAWN_CODE = 3510;
 
+    /**
+     * The sibling recorders' journal prefixes keyed to the same bank
+     * line id — a line they already recorded refuses here, so a
+     * re-classification after an unmatch can never move the bank
+     * twice.
+     */
+    protected const FOREIGN_PREFIXES = ['PAYSET-', 'BANKCHG-', 'EMPADV-'];
+
     public function __construct(
         protected PeriodLockService $locks,
         protected ReconciliationService $reconciliation,
@@ -129,6 +137,19 @@ class BankTransferService
             if ($line->status !== BankTransaction::STATUS_PENDING) {
                 throw new \InvalidArgumentException('Only a pending bank line can be recorded as a transfer.');
             }
+
+            // A sibling recorder may hold the journal instead: the
+            // same unmatch leaves a settlement, charge or advance
+            // alive, and recording a transfer over it would move the
+            // bank twice. Reverse that journal first. This runs before
+            // leg reuse — a reusable own/other-side leg never
+            // legitimises a foreign recorder's journal beneath it.
+            ForeignRecorderGuard::assert(
+                $entity, $line, self::FOREIGN_PREFIXES,
+                fn (string $reference) => new \InvalidArgumentException(
+                    __('reconciliation.transfer.error_recorded_elsewhere', ['reference' => $reference])
+                ),
+            );
 
             // The journal this line needs may already be posted: its
             // own (an unmatch returned the line to pending — the

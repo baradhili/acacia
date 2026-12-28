@@ -77,13 +77,20 @@ class PayrollController extends Controller
             ],
             'employees' => $employees,
             // Who still owes an advance, by employee id — the add-form
-            // hint that says what a deduction should recover.
-            'outstandingAdvances' => EmployeeAdvance::query()
-                ->where('entity_id', $run->entity_id)
-                ->outstanding()
-                ->with('employee:id,name')
-                ->get()
-                ->groupBy('employee_id'),
+            // hint that says what a deduction should recover. The
+            // advance storage can lag a migration behind the code
+            // (module updated, migrations pending): degrade to an
+            // empty hint rather than failing the screen.
+            'outstandingAdvances' => rescue(
+                fn () => EmployeeAdvance::query()
+                    ->where('entity_id', $run->entity_id)
+                    ->outstanding()
+                    ->with('employee:id,name')
+                    ->get()
+                    ->groupBy('employee_id'),
+                collect(),
+                false,
+            ),
         ]);
     }
 
@@ -176,7 +183,10 @@ class PayrollController extends Controller
     public function reverse(Request $request, PayRun $run)
     {
         try {
-            $this->payroll->reverse($run);
+            // The optimistic-target guard: reverse the cycle the form
+            // rendered, never one that landed since.
+            $expectedAccrual = $request->input('expected_accrual_id');
+            $this->payroll->reverse($run, $expectedAccrual !== null ? (int) $expectedAccrual : null);
         } catch (\Throwable $e) {
             report($e);
 
@@ -187,15 +197,27 @@ class PayrollController extends Controller
             ->with('success', 'Pay run reversed — the run is back to draft and the ledger restored.');
     }
 
+    /**
+     * Delete a draft run and its payslips. The status re-check runs
+     * under the run's row lock: a process() committing after an
+     * unlocked draft check would cascade this delete through the
+     * payslips and their advance applications — erasing the only
+     * record of which advances were recovered while the journals and
+     * recovered balances stay.
+     */
     public function destroy(Request $request, PayRun $run)
     {
-        if ($run->isProcessed()) {
-            return redirect()->route('payroll.runs.show', $run)
-                ->with('error', 'Reverse the run before deleting it.');
-        }
+        return DB::transaction(function () use ($run) {
+            $run = PayRun::whereKey($run->id)->lockForUpdate()->firstOrFail();
 
-        $run->delete();
+            if ($run->isProcessed()) {
+                return redirect()->route('payroll.runs.show', $run)
+                    ->with('error', 'Reverse the run before deleting it.');
+            }
 
-        return redirect()->route('payroll.index')->with('success', 'Draft pay run deleted.');
+            $run->delete();
+
+            return redirect()->route('payroll.index')->with('success', 'Draft pay run deleted.');
+        });
     }
 }

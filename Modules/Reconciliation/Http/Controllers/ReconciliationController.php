@@ -205,9 +205,13 @@ class ReconciliationController extends Controller
             ? $this->payrollLiabilities->settlablePayables($entity)
             : collect();
 
-        // Employee-advance card: the staff an advance could belong to
-        // (empty when Payroll is disabled — the card hides with it).
-        $employees = $this->employeeAdvances->employees($entity);
+        // Employee-advance card: the staff an advance could belong
+        // to, for the roles the posting route admits (the Payroll
+        // data this reads is admin/accountant everywhere else) —
+        // empty when Payroll is disabled (the card hides with it).
+        $employees = $request->user()?->hasAnyRole('admin', 'accountant')
+            ? $this->employeeAdvances->employees($entity)
+            : collect();
 
         return view('reconciliation.match', compact(
             'transaction',

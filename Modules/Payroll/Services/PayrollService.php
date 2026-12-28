@@ -42,9 +42,11 @@ use Modules\Payroll\Models\Payslip;
  * A payslip deduction is a post-tax recovery out of net pay — an
  * employee advance (a personal spend the business card absorbed)
  * paid back. Gross, PAYG and super stay untouched; processing credits
- * Employee Advances with the run's deductions and applies them to
- * the employee's outstanding advances oldest-first (each application
- * recorded), and reversing releases exactly those applications.
+ * each advance's own receivable account (stored when the advance was
+ * recorded, so a later account-code override cannot strand it) with
+ * the planned recoveries and applies them to the employee's
+ * outstanding advances oldest-first (each application recorded), and
+ * reversing releases exactly those applications.
  *
  * A psi_residual payee (the conduit-company director) draws the PSI
  * attribution remainder as their gross on quarterly runs — see
@@ -487,14 +489,20 @@ class PayrollService
             $advances = $this->accountOrCreate($entity, 'employee_advances', Account::RECEIVABLE, 'Employee Advances');
             $bank = $this->account($entity, 'bank');
 
+            // The recovery plan first: which advances this run's
+            // deductions pay back — the accrual's advance legs credit
+            // each one's own receivable account (stored on the
+            // advance), so a config override mid-flight cannot mark a
+            // debt recovered while its original receivable lingers.
+            $allocations = $this->planDeductions($current);
+
             // 1. Wages accrual: Dr Salaries & Wages (gross) against the
             //    withheld PAYG, the net owed to employees, and any
             //    advances a deduction is paying back.
-            $accrual = $this->postJournal($current, $entity, $wages, false, [
-                [$paygAccount, $payg],
-                [$wagesPayable, $net],
-                [$advances, $deduction],
-            ], 'ACC');
+            $accrual = $this->postJournal($current, $entity, $wages, false, array_merge(
+                [[$paygAccount, $payg], [$wagesPayable, $net]],
+                $this->advanceCreditLegs($entity, $allocations, $deduction, $advances),
+            ), 'ACC');
 
             // 2. Super accrual: Dr Superannuation Expense / Cr payable.
             $superJournal = $super > 0 ? $this->postJournal($current, $entity, $superExpense, false, [
@@ -508,7 +516,7 @@ class PayrollService
                 [$wagesPayable, $net],
             ], 'PAY') : null;
 
-            $this->allocateDeductions($current);
+            $this->applyAllocations($allocations);
 
             $current->forceFill([
                 'status' => PayRun::STATUS_PROCESSED,
@@ -538,15 +546,17 @@ class PayrollService
     }
 
     /**
-     * Apply this run's deductions to the deducting employees'
-     * outstanding advances, oldest first, recording each application
-     * (advance, payslip, amount) so the reversal releases exactly what
-     * this run recovered. A deduction with no advance behind it (a
-     * recovery typed by hand) applies nothing — the ledger leg is the
-     * accounting truth either way.
+     * Compute (not persist) this run's recovery plan: each deducting
+     * payslip's deduction applied to that employee's outstanding
+     * advances, oldest first. A deduction with no advance behind it
+     * (a recovery typed by hand) plans nothing — the ledger leg is
+     * the accounting truth either way.
+     *
+     * @return list<array{payslip: Payslip, advance: EmployeeAdvance, amount: float}>
      */
-    protected function allocateDeductions(PayRun $run): void
+    protected function planDeductions(PayRun $run): array
     {
+        $plan = [];
         foreach ($run->payslips()->where('deduction', '>', 0)->get() as $payslip) {
             $capacity = (float) $payslip->deduction;
             foreach ($this->outstandingAdvances($run, $payslip) as $advance) {
@@ -555,17 +565,69 @@ class PayrollService
                 }
 
                 $applied = min($capacity, $advance->outstandingAmount());
-                $advance->forceFill([
-                    'recovered_amount' => round((float) $advance->recovered_amount + $applied, 2),
-                ])->save();
-                AdvanceApplication::create([
-                    'advance_id' => $advance->id,
-                    'payslip_id' => $payslip->id,
-                    'amount' => $applied,
-                ]);
+                $plan[] = ['payslip' => $payslip, 'advance' => $advance, 'amount' => $applied];
                 $capacity -= $applied;
             }
         }
+
+        return $plan;
+    }
+
+    /**
+     * Persist the plan: each application row (so the reversal
+     * releases exactly what this run recovered) and the advance's
+     * running recovered_amount.
+     *
+     * @param  list<array{payslip: Payslip, advance: EmployeeAdvance, amount: float}>  $plan
+     */
+    protected function applyAllocations(array $plan): void
+    {
+        foreach ($plan as $allocation) {
+            $allocation['advance']->forceFill([
+                'recovered_amount' => round((float) $allocation['advance']->recovered_amount + $allocation['amount'], 2),
+            ])->save();
+            AdvanceApplication::create([
+                'advance_id' => $allocation['advance']->id,
+                'payslip_id' => $allocation['payslip']->id,
+                'amount' => $allocation['amount'],
+            ]);
+        }
+    }
+
+    /**
+     * The accrual's advance legs: each planned recovery credited to
+     * the advance's own account, and the unallocated remainder of the
+     * run's deductions (typed-by-hand recoveries, advances without a
+     * stored account) to the currently configured one.
+     *
+     * @param  list<array{payslip: Payslip, advance: EmployeeAdvance, amount: float}>  $plan
+     * @return list<array{0: Account, 1: float}>
+     */
+    protected function advanceCreditLegs(Entity $entity, array $plan, float $deduction, Account $configured): array
+    {
+        $byAccount = [];
+        $allocated = 0.0;
+        foreach ($plan as $allocation) {
+            $accountId = $allocation['advance']->ifrs_account_id ?: $configured->id;
+            $byAccount[$accountId] = round(($byAccount[$accountId] ?? 0) + $allocation['amount'], 2);
+            $allocated = round($allocated + $allocation['amount'], 2);
+        }
+
+        $remainder = round($deduction - $allocated, 2);
+        if ($remainder >= 0.005) {
+            $byAccount[$configured->id] = round(($byAccount[$configured->id] ?? 0) + $remainder, 2);
+        }
+
+        $legs = [];
+        foreach ($byAccount as $accountId => $amount) {
+            // The stored account cannot have left the entity's chart
+            // (journals still post to it); the configured one stands
+            // in should a hand-crafted row claim otherwise.
+            $account = Account::where('entity_id', $entity->id)->whereKey($accountId)->first() ?? $configured;
+            $legs[] = [$account, $amount];
+        }
+
+        return $legs;
     }
 
     /**
@@ -689,9 +751,16 @@ class PayrollService
     /**
      * Reverse a processed run: mirror the three journals back out and
      * return the run to draft (payslips kept for editing). The
-     * advances its deductions absorbed return to outstanding.
+     * advances its deductions absorbed return to outstanding. The
+     * optional expectedAccrualId is the optimistic-target guard: the
+     * processing cycle the reversal decision was made about (the
+     * accrual journal the form rendered — one id per cycle, unlike a
+     * timestamp that two same-second cycles share). When the run was
+     * reversed and reprocessed since, the current cycle is a
+     * DIFFERENT one and the reversal refuses rather than undo
+     * journals the decision never saw.
      */
-    public function reverse(PayRun $run): PayRun
+    public function reverse(PayRun $run, ?int $expectedAccrualId = null): PayRun
     {
         if (! $run->isProcessed()) {
             throw new \InvalidArgumentException('Only processed runs can be reversed.');
@@ -700,7 +769,7 @@ class PayrollService
         $entity = IfrsPosting::resolveEntity();
         $this->assertDatePostable($run->payment_date, $entity, 'payment date');
 
-        return DB::transaction(function () use ($run) {
+        return DB::transaction(function () use ($run, $expectedAccrualId) {
             // The authoritative instance under its own row lock: the
             // journal pointers and the advance allocations a reversal
             // touches must be the same processing instance — a request
@@ -710,6 +779,12 @@ class PayrollService
             $current = PayRun::whereKey($run->id)->lockForUpdate()->firstOrFail();
             if (! $current->isProcessed()) {
                 throw new \InvalidArgumentException('Only processed runs can be reversed.');
+            }
+
+            if ($expectedAccrualId !== null && (int) $current->ifrs_transaction_id !== $expectedAccrualId) {
+                // User-facing: the controller flashes exception
+                // messages on this screen's path.
+                throw new \InvalidArgumentException(__('payroll.runs.error_stale_cycle'));
             }
 
             // The same entity-row lock process() holds: a reversal's

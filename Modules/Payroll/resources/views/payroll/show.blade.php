@@ -30,6 +30,7 @@
                 <form method="POST" action="{{ route('payroll.runs.reverse', $run) }}"
                     onsubmit="return confirm('Reverse this run? The journals mirror back out and the run returns to draft.');">
                     @csrf
+                    <input type="hidden" name="expected_accrual_id" value="{{ $run->ifrs_transaction_id }}">
                     <button class="px-4 py-2 border border-amber-300 text-amber-700 rounded-lg hover:bg-amber-50 text-sm font-medium">
                         Reverse run
                     </button>

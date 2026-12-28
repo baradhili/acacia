@@ -23,6 +23,7 @@ use Modules\Reconciliation\Services\BankChargeService;
 use Modules\Reconciliation\Services\BankTransferService;
 use Modules\Reconciliation\Services\EmployeeAdvanceService;
 use Modules\Reconciliation\Services\ReconciliationService;
+use Spatie\Permission\Models\Role;
 use Tests\TestCase;
 
 /**
@@ -55,7 +56,10 @@ class EmployeeAdvanceTest extends TestCase
         $this->entity = $this->seedIfrs();
         $this->operating = $this->account(320);
         $this->service = app(EmployeeAdvanceService::class);
-        $this->user = User::factory()->create(['entity_id' => $this->entity->id]);
+        // The advance card and its route are admin/accountant-gated
+        // (Payroll's employee data); the suite acts as an accountant.
+        Role::firstOrCreate(['name' => 'accountant']);
+        $this->user = tap(User::factory()->create(['entity_id' => $this->entity->id]))->assignRole('accountant');
     }
 
     protected function tearDown(): void
@@ -180,13 +184,16 @@ class EmployeeAdvanceTest extends TestCase
         $this->assertEqualsWithDelta(0.0, $check['gap'], 0.001);
 
         // The tracked debt: outstanding, anchored to the bank line and
-        // its journal.
+        // its journal, and pinned to the receivable account it posted
+        // to (recovery credits it back there whatever the config says
+        // later).
         $advance = EmployeeAdvance::firstOrFail();
         $this->assertEquals($jane->id, $advance->employee_id);
         $this->assertEquals(11.50, (float) $advance->amount);
         $this->assertTrue($advance->isOutstanding());
         $this->assertEquals($line->id, $advance->bank_transaction_id);
         $this->assertEquals($leg->transaction_id, $advance->ifrs_journal_id);
+        $this->assertEquals($advances->id, $advance->ifrs_account_id);
 
         $this->assertDatabaseHas('reconciliation_history', [
             'bank_transaction_id' => $line->id,
@@ -366,6 +373,80 @@ class EmployeeAdvanceTest extends TestCase
         $this->assertCount(1, EmployeeAdvance::get());
     }
 
+    public function test_a_line_recorded_as_an_advance_refuses_re_recording_as_a_transfer(): void
+    {
+        // The third direction: the transfer recorder holds the same
+        // no-double-post rule, so an unmatched advance line cannot
+        // become an equity movement while its debt journal stays.
+        $jane = $this->employee();
+        $line = $this->personalSpendLine();
+        $this->service->record($line, $this->operating->id, $jane->id);
+
+        app(ReconciliationService::class)->unlinkTransaction($line->refresh());
+
+        try {
+            app(BankTransferService::class)->record($line->refresh(), $this->operating->id, null);
+            $this->fail('Re-recording an advance line as a transfer must refuse.');
+        } catch (\InvalidArgumentException $e) {
+            $this->assertStringContainsString('already has a recorded journal', $e->getMessage());
+        }
+
+        $this->assertSame(BankTransaction::STATUS_PENDING, $line->refresh()->status);
+        $this->assertCount(1, EmployeeAdvance::get());
+    }
+
+    public function test_a_line_that_claimed_the_other_transfer_side_refuses_re_recording_as_an_advance(): void
+    {
+        // The transfer journal carries the OTHER feed line's id: this
+        // line claimed its opposite bank leg. After an unmatch, the
+        // reference lookup alone would miss it — the unlink history
+        // names the journal this line reconciled against, and the
+        // advance refuses while that journal lives. Reversing the
+        // transfer frees the line.
+        $jane = $this->employee();
+        $savings = Account::create([
+            'name' => 'Savings Account',
+            'account_type' => Account::BANK,
+            'code' => 330,
+            'currency_id' => $this->entity->currency_id,
+            'entity_id' => $this->entity->id,
+        ]);
+        $inbound = BankTransaction::create([
+            'source' => BankTransaction::SOURCE_WISE,
+            'source_id' => 'WISE-'.uniqid(),
+            'description' => 'Transfer to savings',
+            'amount' => 11.50,
+            'currency' => 'AUD',
+            'type' => BankTransaction::TYPE_CREDIT,
+            'transaction_date' => Carbon::parse('2026-10-06'),
+            'status' => BankTransaction::STATUS_PENDING,
+        ]);
+
+        $transfers = app(BankTransferService::class);
+        $transfers->record($inbound, $savings->id, $this->operating->id);
+
+        // This line claims the operating-side leg of that journal —
+        // one journal, two feed lines.
+        $line = $this->personalSpendLine();
+        $transfers->record($line, $this->operating->id, $savings->id);
+        $this->assertSame(1, Transaction::query()->where('reference', 'like', 'XFER-%')->count());
+
+        app(ReconciliationService::class)->unlinkTransaction($line->refresh());
+
+        try {
+            $this->service->record($line->refresh(), $this->operating->id, $jane->id);
+            $this->fail('Recording an advance over the other side\'s live transfer journal must refuse.');
+        } catch (\InvalidArgumentException $e) {
+            $this->assertStringContainsString('already has a recorded journal', $e->getMessage());
+        }
+
+        $transfers->reverse((int) Transaction::query()->where('reference', 'XFER-'.$inbound->id)->value('id'));
+
+        $this->service->record($line->refresh(), $this->operating->id, $jane->id);
+        $this->assertTrue($line->refresh()->isMatched());
+        $this->assertCount(1, EmployeeAdvance::get());
+    }
+
     public function test_a_disabled_payroll_module_hides_and_refuses_the_card(): void
     {
         // The config guard: Payroll's provider merges its config only
@@ -424,6 +505,31 @@ class EmployeeAdvanceTest extends TestCase
         $this->assertTrue($advance->refresh()->isOutstanding());
         $this->assertEqualsWithDelta(11.50, $this->balance(470), 0.001);
         $this->assertEqualsWithDelta(-11.50, $this->balance(320), 0.001);
+    }
+
+    public function test_non_financial_roles_never_see_or_post_the_advance(): void
+    {
+        // The card reads (and the route writes) Payroll's employee
+        // data, which the Payroll module guards behind
+        // admin/accountant everywhere — a role-less signed-in user
+        // gets neither.
+        $plain = User::factory()->create(['entity_id' => $this->entity->id]);
+        $line = $this->personalSpendLine();
+
+        $this->actingAs($plain)
+            ->get(route('reconciliation.match', $line))
+            ->assertOk()
+            ->assertDontSee(__('reconciliation.advance.title'), false);
+
+        $this->actingAs($plain)
+            ->post(route('reconciliation.employee-advance', $line), [
+                'employee_id' => 1,
+                'bank_account_id' => $this->operating->id,
+            ])
+            ->assertForbidden();
+
+        $this->assertSame(BankTransaction::STATUS_PENDING, $line->refresh()->status);
+        $this->assertCount(0, EmployeeAdvance::get());
     }
 
     public function test_the_card_renders_for_money_out_lines_only(): void

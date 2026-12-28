@@ -207,7 +207,12 @@ class EmployeeAdvanceService
                 // same unmatch leaves a transfer, charge or liability
                 // settlement alive, and re-classifying here would move
                 // the bank twice. Reverse that journal first.
-                $this->assertNoForeignRecorder($entity, $line);
+                ForeignRecorderGuard::assert(
+                    $entity, $line, self::FOREIGN_PREFIXES,
+                    fn (string $reference) => new \InvalidArgumentException(
+                        __('reconciliation.advance.error_recorded_elsewhere', ['reference' => $reference])
+                    ),
+                );
 
                 IfrsPosting::ensureReportingPeriod($date, $entity);
 
@@ -274,6 +279,12 @@ class EmployeeAdvanceService
                 'amount' => $amount,
                 'description' => $notes ?? $line->description,
                 'ifrs_journal_id' => $leg->transaction_id,
+                // The journal's own main account — fresh or re-matched,
+                // this is the receivable the recovery must credit,
+                // never wherever a later config change points.
+                'ifrs_account_id' => Transaction::withoutGlobalScope(EntityScope::class)
+                    ->whereKey($leg->transaction_id)
+                    ->value('account_id'),
             ])->save();
 
             $details = $journal !== null
@@ -331,42 +342,6 @@ class EmployeeAdvanceService
         }
 
         return $leg;
-    }
-
-    /**
-     * Refuse a line a sibling recorder already holds a live journal
-     * for (transfer, payroll liability settlement, bank charge):
-     * unmatch returns the line to pending without removing that
-     * journal, and recording an advance over it would move the bank
-     * twice while the first classification's legs linger
-     * unreconciled. Split journals extend the base reference (-2,
-     * -3...), and a journal carrying its -REV reversal mirror is
-     * dead — the books no longer hold it, so the line is free.
-     */
-    protected function assertNoForeignRecorder($entity, BankTransaction $line): void
-    {
-        $references = Transaction::withoutGlobalScope(EntityScope::class)
-            ->where('entity_id', $entity->id)
-            ->where(function ($query) use ($line) {
-                foreach (self::FOREIGN_PREFIXES as $prefix) {
-                    $base = $prefix.$line->id;
-                    $query->orWhere(function ($q) use ($base) {
-                        $q->where('reference', $base)
-                            ->orWhere('reference', 'like', $base.'-%');
-                    });
-                }
-            })
-            ->pluck('reference');
-
-        $live = $references
-            ->reject(fn (string $reference) => str_ends_with($reference, '-REV'))
-            ->reject(fn (string $reference) => $references->contains($reference.'-REV'));
-
-        if ($live->isNotEmpty()) {
-            throw new \InvalidArgumentException(__('reconciliation.advance.error_recorded_elsewhere', [
-                'reference' => $live->first(),
-            ]));
-        }
     }
 
     /**

@@ -9,12 +9,14 @@ use Illuminate\Database\Eloquent\Relations\BelongsTo;
 /**
  * Money the business paid on an employee's behalf — typically a
  * personal spend that landed on the company card — recorded from the
- * reconciliation match screen (Dr Employee Advances / Cr Bank, the
+ * reconciliation match screen (Dr Employee Advances / Cr bank, the
  * bank line matched to the journal's bank leg) and recovered through
  * pay run payslip deductions. recovered_amount carries how much the
  * FIFO allocation has applied so far, so one advance can be paid
  * back across several runs; reversing a run gives its deductions
- * back. The outstanding balance is the difference.
+ * back. The outstanding balance is the difference. ifrs_account_id
+ * pins the receivable account the advance posted to: recovery legs
+ * credit it back there, never wherever a later config change points.
  */
 class EmployeeAdvance extends Model
 {
@@ -26,6 +28,7 @@ class EmployeeAdvance extends Model
         'description',
         'bank_transaction_id',
         'ifrs_journal_id',
+        'ifrs_account_id',
     ];
 
     protected $casts = [

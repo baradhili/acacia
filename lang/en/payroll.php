@@ -78,6 +78,7 @@ return [
         'advance_summary' => ':name owes :amount',
         'error_deduction_net' => 'The deduction exceeds net pay — a payslip cannot pay out negative net.',
         'error_foreign_payslip' => 'That payslip belongs to a different pay run.',
+        'error_stale_cycle' => 'This pay run was reprocessed since you loaded it — review the current run and reverse again.',
     ],
 
     // The employee master-data screens — new strings only.

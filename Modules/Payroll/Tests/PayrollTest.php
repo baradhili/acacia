@@ -658,6 +658,66 @@ class PayrollTest extends TestCase
         $this->assertNotNull($jane->fresh());
     }
 
+    public function test_recovery_credits_the_advances_own_account_not_the_configured_one(): void
+    {
+        // The advance pinned the receivable it posted to; a later
+        // config change (or a hand-migrated chart) must not strand
+        // it: the recovery credits the stored account, and the
+        // currently configured one is not touched.
+        $jane = $this->employee();
+        $legacy = Account::create([
+            'name' => 'Legacy Advances',
+            'account_type' => Account::RECEIVABLE,
+            'code' => 475,
+            'currency_id' => $this->entity->currency_id,
+            'entity_id' => $this->entity->id,
+        ]);
+        EmployeeAdvance::create([
+            'entity_id' => $this->entity->id,
+            'employee_id' => $jane->id,
+            'amount' => 11.50,
+            'description' => 'Personal card spend',
+            'ifrs_account_id' => $legacy->id,
+        ]);
+
+        $run = $this->payroll->createRun([
+            'frequency' => 'fortnightly',
+            'period_start' => '2026-09-01',
+            'period_end' => '2026-09-14',
+            'payment_date' => '2026-09-15',
+        ]);
+        $this->payroll->addPayslip($run, $jane, 76, null, 11.50);
+        $this->payroll->process($run);
+
+        $this->assertEquals(-11.50, $this->balance(475));
+        $this->assertEquals(0.0, $this->balance(470));
+        $this->assertFalse(EmployeeAdvance::firstOrFail()->refresh()->isOutstanding());
+    }
+
+    public function test_a_stale_reversal_target_refuses(): void
+    {
+        // The reverse decision was made about a processing instance;
+        // when the run was reprocessed since (the expected processed_at
+        // no longer matches), the reversal refuses instead of undoing
+        // journals the decision never saw.
+        $jane = $this->employee();
+        $run = $this->runWithPayslip($jane);
+        $this->payroll->process($run);
+
+        try {
+            $this->payroll->reverse($run, 999999);
+            $this->fail('A stale reversal target must refuse.');
+        } catch (\InvalidArgumentException $e) {
+            $this->assertSame(__('payroll.runs.error_stale_cycle'), $e->getMessage());
+        }
+
+        $this->assertTrue($run->refresh()->isProcessed());
+
+        // The current cycle's own accrual id reverses fine.
+        $this->payroll->reverse($run, (int) $run->ifrs_transaction_id);
+        $this->assertFalse($run->refresh()->isProcessed());
+    }
+
     public function test_reversing_a_run_restores_the_balances(): void
     {
         $jane = $this->employee();

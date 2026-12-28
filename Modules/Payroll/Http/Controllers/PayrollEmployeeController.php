@@ -96,8 +96,10 @@ class PayrollEmployeeController extends Controller
         // An advance is a live debt the books still carry (Dr Employee
         // Advances) — deleting the payee would orphan it with nobody to
         // recover it from. The migration restricts the delete too; this
-        // is the message the restriction deserves.
-        if (class_exists(EmployeeAdvance::class) && $employee->advances()->exists()) {
+        // is the message the restriction deserves. The advance storage
+        // can lag a migration behind the code: degrade to allowing the
+        // delete rather than failing it.
+        if (class_exists(EmployeeAdvance::class) && rescue(fn () => $employee->advances()->exists(), false, false)) {
             return redirect()->route('payroll.employees.index')
                 ->with('error', __('payroll.employees.error_advance_delete'));
         }

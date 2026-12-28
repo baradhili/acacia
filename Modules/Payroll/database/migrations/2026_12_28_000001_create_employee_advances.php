@@ -34,6 +34,11 @@ return new class extends Migration
             $table->unsignedBigInteger('bank_transaction_id')->nullable();
             $table->foreign('bank_transaction_id')->references('id')->on('bank_transactions')->nullOnDelete();
             $table->unsignedBigInteger('ifrs_journal_id')->nullable();
+            // The receivable account the advance journal debited —
+            // recovery legs credit back HERE, never wherever a later
+            // config change points, so an override mid-flight cannot
+            // mark the debt recovered while its receivable lingers.
+            $table->unsignedBigInteger('ifrs_account_id')->nullable();
             $table->timestamps();
             $table->index('employee_id');
         });

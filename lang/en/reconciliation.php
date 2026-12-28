@@ -124,6 +124,7 @@ return [
         'reverse' => 'Reverse',
         'reverse_confirm' => 'Reverse this transfer journal? A mirror entry undoes it in the books, and any bank line matched to it returns to pending so the movement can be recorded again.',
         'reversed' => 'Transfer journal reversed — the books no longer hold the movement; the bank line is pending again.',
+        'error_recorded_elsewhere' => 'This line already has a recorded journal (:reference — unmatching does not remove it). Reverse that journal first, or match the line back to it.',
     ],
 
     'settlement' => [
@@ -141,6 +142,7 @@ return [
         'refund_intro' => 'For money coming back from the ATO or a super fund — an over-remitted instalment returned. The journal (Dr bank / Cr the liability) is dated the bank line\'s date and this line matches to it, restoring the liability — never Funds Introduced equity.',
         'refund_bank_account' => 'Into bank account',
         'refund_submit' => 'Post refund and match',
+        'error_recorded_elsewhere' => 'This line already has a recorded journal (:reference — unmatching does not remove it). Reverse that journal first, or match the line back to it.',
     ],
 
     // The employee-advance card on the match screen: a personal spend
