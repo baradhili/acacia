@@ -74,6 +74,7 @@
                         <th class="px-4 py-3 text-right text-xs font-medium text-gray-500 uppercase">Gross</th>
                         <th class="px-4 py-3 text-right text-xs font-medium text-gray-500 uppercase">PAYG</th>
                         <th class="px-4 py-3 text-right text-xs font-medium text-gray-500 uppercase">Super</th>
+                        <th class="px-4 py-3 text-right text-xs font-medium text-gray-500 uppercase">{{ __('payroll.runs.deduction') }}</th>
                         <th class="px-4 py-3 text-right text-xs font-medium text-gray-500 uppercase">Net</th>
                         <th class="px-4 py-3 text-left text-xs font-medium text-gray-500 uppercase">Flags</th>
                         @unless($run->isProcessed()) <th class="px-4 py-3"></th> @endunless
@@ -87,6 +88,7 @@
                             <td class="px-4 py-3 text-right text-gray-900">${{ number_format((float) $payslip->gross, 2) }}</td>
                             <td class="px-4 py-3 text-right text-gray-600">${{ number_format((float) $payslip->payg_withheld, 2) }}</td>
                             <td class="px-4 py-3 text-right text-gray-600">${{ number_format((float) $payslip->super, 2) }}</td>
+                            <td class="px-4 py-3 text-right text-gray-600">{{ (float) $payslip->deduction > 0 ? '$'.number_format((float) $payslip->deduction, 2) : '—' }}</td>
                             <td class="px-4 py-3 text-right font-medium text-gray-900">${{ number_format((float) $payslip->net_pay, 2) }}</td>
                             <td class="px-4 py-3">
                                 @if($payslip->is_closely_linked)
@@ -107,7 +109,7 @@
                         </tr>
                     @empty
                         <tr>
-                            <td colspan="{{ $run->isProcessed() ? 7 : 8 }}" class="px-4 py-8 text-center text-gray-500">
+                            <td colspan="{{ $run->isProcessed() ? 8 : 9 }}" class="px-4 py-8 text-center text-gray-500">
                                 No payslips yet — add one below.
                             </td>
                         </tr>
@@ -118,9 +120,21 @@
     </div>
 
     @unless($run->isProcessed())
+        @if($outstandingAdvances->isNotEmpty())
+            <p class="mb-4 text-sm text-amber-800 bg-amber-50 border border-amber-200 rounded-lg px-4 py-3">
+                {{ __('payroll.runs.outstanding_advances', [
+                    'list' => $outstandingAdvances
+                        ->map(fn ($advances) => __('payroll.runs.advance_summary', [
+                            'name' => $advances->first()->employee?->name ?? '—',
+                            'amount' => '$'.number_format($advances->sum(fn ($a) => $a->outstandingAmount()), 2),
+                        ]))
+                        ->implode(' · '),
+                ]) }}
+            </p>
+        @endif
         @if($employees->isNotEmpty())
             <form method="POST" action="{{ route('payroll.runs.payslips.store', $run) }}"
-                class="bg-white rounded-lg shadow p-6 grid grid-cols-1 md:grid-cols-5 gap-3 items-end">
+                class="bg-white rounded-lg shadow p-6 grid grid-cols-1 md:grid-cols-6 gap-3 items-end">
                 @csrf
                 <div class="md:col-span-2">
                     <label class="block text-xs font-medium text-gray-500 mb-1">Staff member</label>
@@ -148,6 +162,13 @@
                         placeholder="leave blank for hours × rate / salary"
                         class="w-full border-gray-300 rounded-lg text-sm">
                     @error('gross') <p class="text-xs text-red-600 mt-1">{{ $message }}</p> @enderror
+                </div>
+                <div>
+                    <label class="block text-xs font-medium text-gray-500 mb-1">{{ __('payroll.runs.deduction_label') }}</label>
+                    <input type="number" name="deduction" step="0.01" min="0" value="{{ old('deduction') }}"
+                        placeholder="{{ __('payroll.runs.deduction_placeholder') }}"
+                        class="w-full border-gray-300 rounded-lg text-sm">
+                    @error('deduction') <p class="text-xs text-red-600 mt-1">{{ $message }}</p> @enderror
                 </div>
                 <div>
                     <button class="w-full px-4 py-2 bg-indigo-600 text-white rounded-lg text-sm hover:bg-indigo-700">

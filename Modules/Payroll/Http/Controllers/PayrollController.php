@@ -6,6 +6,7 @@ use App\Http\Controllers\Controller;
 use Illuminate\Http\Request;
 use Illuminate\Validation\Rule;
 use Modules\Payroll\Models\Employee;
+use Modules\Payroll\Models\EmployeeAdvance;
 use Modules\Payroll\Models\PayRun;
 use Modules\Payroll\Models\Payslip;
 use Modules\Payroll\Services\PayrollService;
@@ -69,16 +70,27 @@ class PayrollController extends Controller
                 'gross' => (float) $run->payslips->sum('gross'),
                 'payg' => (float) $run->payslips->sum('payg_withheld'),
                 'super' => (float) $run->payslips->sum('super'),
-                'net' => round((float) $run->payslips->sum('gross') - (float) $run->payslips->sum('payg_withheld'), 2),
+                'net' => round((float) $run->payslips->sum('gross')
+                    - (float) $run->payslips->sum('payg_withheld')
+                    - (float) $run->payslips->sum('deduction'), 2),
             ],
             'employees' => $employees,
+            // Who still owes an advance, by employee id — the add-form
+            // hint that says what a deduction should recover.
+            'outstandingAdvances' => EmployeeAdvance::query()
+                ->where('entity_id', $run->entity_id)
+                ->outstanding()
+                ->with('employee:id,name')
+                ->get()
+                ->groupBy('employee_id'),
         ]);
     }
 
     /**
      * Add one employee's payslip to a draft run. hours and gross are
      * both optional; when both arrive, gross overrides the hours-based
-     * calculation while hours remain recorded. An absent optional
+     * calculation while hours remain recorded. The deduction (an
+     * advance recovery, typically) is optional too. An absent optional
      * field never reaches the validated array, so the isset guards —
      * not the nullable rule — keep the hours-only path from reading a
      * missing key.
@@ -89,6 +101,7 @@ class PayrollController extends Controller
             'employee_id' => ['required', 'integer', 'exists:employees,id'],
             'hours' => ['nullable', 'numeric', 'min:0'],
             'gross' => ['nullable', 'numeric', 'min:0'],
+            'deduction' => ['nullable', 'numeric', 'min:0'],
             'notes' => ['nullable', 'string'],
         ]);
 
@@ -100,6 +113,7 @@ class PayrollController extends Controller
                 $employee,
                 isset($validated['hours']) ? (float) $validated['hours'] : null,
                 isset($validated['gross']) ? (float) $validated['gross'] : null,
+                isset($validated['deduction']) ? (float) $validated['deduction'] : null,
                 $validated['notes'] ?? null,
             );
         } catch (\Throwable $e) {

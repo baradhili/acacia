@@ -67,4 +67,14 @@ return [
             'quarterly' => 'Quarterly',
         ],
     ],
+
+    // The pay run screen — new strings only (the screen's legacy
+    // labels stay hard-coded until the screen converts wholesale).
+    'runs' => [
+        'deduction' => 'Deduction',
+        'deduction_label' => 'Deduction (advance recovery)',
+        'deduction_placeholder' => 'post-tax, out of net pay',
+        'outstanding_advances' => 'Outstanding advances: :list. A deduction on the payslip recovers them.',
+        'advance_summary' => ':name owes :amount',
+    ],
 ];

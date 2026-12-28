@@ -3,6 +3,32 @@
 All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [Unreleased] — 2026-12-28
+
+### Added — employee advances: a personal spend on the business account, recovered from the next pay run
+
+An employee's personal card spend landing on the company account had
+nowhere correct to go: payslips carried no deduction, the pay run's
+journals had no recovery leg, and the reconciliation match screen
+could only book the line as equity, an expense or a transfer — none
+of which say "the employee owes us this". The match screen now has a
+"Record as an employee advance" card (money-out lines, Payroll
+enabled): it posts Dr Employee Advances (470, lazily created /
+seeded) / Cr bank dated the line's date, matches the line to the
+journal's bank leg, and creates a tracked advance record. The pay
+run screen shows each employee's outstanding advances beside the
+add-payslip form, which gains a deduction field — post-tax, out of
+net pay, so gross, PAYG and super are untouched. Processing a run
+with deductions credits Employee Advances in the wages accrual and
+applies the deductions to the outstanding advances oldest-first
+(partial recovery across several runs supported, each application
+recorded); reversing the run releases exactly those applications —
+never a payslip's whole deduction, so a hand-typed deduction reversed
+later cannot strip another run's recovery. Processing and reversal
+serialise on the entity-row lock. The whole loop is tested end to
+end: bank line → advance → deduction → recovered → (reverse) →
+outstanding.
+
 ## [Unreleased] — 2026-12-23
 
 ### Fixed — deploy: takeover left the Backups page locked out of its destination

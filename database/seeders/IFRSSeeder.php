@@ -167,6 +167,10 @@ class IFRSSeeder extends Seeder
         $this->createAccount('GST Receivable', Account::CURRENT_ASSET, 430, $entity);
         $this->createAccount('Undeposited Funds', Account::CURRENT_ASSET, 440, $entity);
         $this->createAccount('Director Loan Receivable', Account::CURRENT_ASSET, 450, $entity);
+        // Staff advances — money the business paid on an employee's
+        // behalf (a personal spend on the company card), recovered
+        // through pay-run deductions.
+        $this->createAccount('Employee Advances', Account::RECEIVABLE, 470, $entity);
         // Subscriptions/licences paid in advance sit here until amortised
         // to 7500 by the prepayments:amortise runner.
         $this->createAccount('Prepaid Subscriptions', Account::CURRENT_ASSET, 460, $entity);

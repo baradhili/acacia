@@ -11,10 +11,13 @@ use IFRS\Models\Account;
 use IFRS\Models\Entity;
 use IFRS\Models\LineItem;
 use IFRS\Models\ReportingPeriod;
+use IFRS\Scopes\EntityScope;
 use IFRS\Transactions\JournalEntry;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Log;
+use Modules\Payroll\Models\AdvanceApplication;
 use Modules\Payroll\Models\Employee;
+use Modules\Payroll\Models\EmployeeAdvance;
 use Modules\Payroll\Models\PayRun;
 use Modules\Payroll\Models\Payslip;
 
@@ -25,7 +28,7 @@ use Modules\Payroll\Models\Payslip;
  * specifies), super guarantee on ordinary earnings, and the
  * two-stage-style posting the dividend flow uses:
  *
- *   1. Dr Salaries & Wages (gross)      / Cr PAYG Withheld, Cr Wages Payable (net)
+ *   1. Dr Salaries & Wages (gross)      / Cr PAYG Withheld, Cr Wages Payable (net), Cr Employee Advances (deductions)
  *   2. Dr Superannuation Expense        / Cr Superannuation Payable
  *   3. Dr Wages Payable (net)           / Cr Bank
  *
@@ -35,6 +38,13 @@ use Modules\Payroll\Models\Payslip;
  * flagged on the employee, snapshotted onto their payslips, and shown
  * on the run — contractors (typically PSI workers) withhold nothing
  * and draw no super.
+ *
+ * A payslip deduction is a post-tax recovery out of net pay — an
+ * employee advance (a personal spend the business card absorbed)
+ * paid back. Gross, PAYG and super stay untouched; processing credits
+ * Employee Advances with the run's deductions and applies them to
+ * the employee's outstanding advances oldest-first (each application
+ * recorded), and reversing releases exactly those applications.
  *
  * A psi_residual payee (the conduit-company director) draws the PSI
  * attribution remainder as their gross on quarterly runs — see
@@ -368,19 +378,30 @@ class PayrollService
 
     /**
      * Add or refresh an employee's payslip on a draft run (one per
-     * employee per run).
+     * employee per run). The deduction is a post-tax recovery out of
+     * net pay (an advance being paid back, say) — it must leave net
+     * pay non-negative, or nothing is saved.
      */
-    public function addPayslip(PayRun $run, Employee $employee, ?float $hours = null, ?float $grossOverride = null, ?string $notes = null): Payslip
+    public function addPayslip(PayRun $run, Employee $employee, ?float $hours = null, ?float $grossOverride = null, ?float $deduction = null, ?string $notes = null): Payslip
     {
         if ($run->isProcessed()) {
             throw new \InvalidArgumentException('This pay run is already processed — reverse it to edit.');
         }
 
         $figures = $this->computePayslip($employee, $run, $hours, $grossOverride);
+        $deduction = round(max(0.0, $deduction ?? 0.0), 2);
+        $figures['net_pay'] = round($figures['net_pay'] - $deduction, 2);
+
+        if ($figures['net_pay'] < 0) {
+            throw new \InvalidArgumentException(
+                'The deduction exceeds net pay — a payslip cannot pay out negative net.'
+            );
+        }
 
         return Payslip::updateOrCreate(
             ['pay_run_id' => $run->id, 'employee_id' => $employee->id],
             $figures + [
+                'deduction' => $deduction,
                 'is_closely_linked' => (bool) $employee->is_closely_linked,
                 'is_personal_services' => (bool) $employee->is_personal_services,
                 'notes' => $notes,
@@ -408,9 +429,20 @@ class PayrollService
         $gross = round((float) $run->payslips()->sum('gross'), 2);
         $payg = round((float) $run->payslips()->sum('payg_withheld'), 2);
         $super = round((float) $run->payslips()->sum('super'), 2);
-        $net = round($gross - $payg, 2);
+        $deduction = round((float) $run->payslips()->sum('deduction'), 2);
+        $net = round($gross - $payg - $deduction, 2);
 
-        return DB::transaction(function () use ($run, $entity, $gross, $payg, $super, $net) {
+        return DB::transaction(function () use ($run, $entity, $gross, $payg, $super, $net, $deduction) {
+            // The entity-row lock createRun's seeding and the BAS
+            // settlement take, held to commit: concurrent runs
+            // serialise here, so the advance allocations below (and
+            // the PSI staleness check inside) can never interleave a
+            // read-modify-write.
+            Entity::withoutGlobalScope(EntityScope::class)
+                ->whereKey($entity->id)
+                ->lockForUpdate()
+                ->first();
+
             // A psi_residual payslip was computed when it was seeded;
             // the requirement may have moved since (another run
             // processed, a run reversed, an invoice cancelled). Under
@@ -423,13 +455,16 @@ class PayrollService
             $paygAccount = $this->account($entity, 'payg_withholding');
             $superPayable = $this->account($entity, 'super_payable');
             $wagesPayable = $this->accountOrCreate($entity, 'wages_payable', Account::CURRENT_LIABILITY, 'Wages Payable');
+            $advances = $this->accountOrCreate($entity, 'employee_advances', Account::RECEIVABLE, 'Employee Advances');
             $bank = $this->account($entity, 'bank');
 
             // 1. Wages accrual: Dr Salaries & Wages (gross) against the
-            //    withheld PAYG and the net owed to employees.
+            //    withheld PAYG, the net owed to employees, and any
+            //    advances a deduction is paying back.
             $accrual = $this->postJournal($run, $entity, $wages, false, [
                 [$paygAccount, $payg],
                 [$wagesPayable, $net],
+                [$advances, $deduction],
             ], 'ACC');
 
             // 2. Super accrual: Dr Superannuation Expense / Cr payable.
@@ -441,6 +476,8 @@ class PayrollService
             $payment = $this->postJournal($run, $entity, $bank, true, [
                 [$wagesPayable, $net],
             ], 'PAY');
+
+            $this->allocateDeductions($run);
 
             $run->forceFill([
                 'status' => PayRun::STATUS_PROCESSED,
@@ -456,11 +493,81 @@ class PayrollService
                 'gross' => $gross,
                 'payg' => $payg,
                 'super' => $super,
+                'deduction' => $deduction,
                 'net' => $net,
             ]);
 
             return $run;
         });
+    }
+
+    /**
+     * Apply this run's deductions to the deducting employees'
+     * outstanding advances, oldest first, recording each application
+     * (advance, payslip, amount) so the reversal releases exactly what
+     * this run recovered. A deduction with no advance behind it (a
+     * recovery typed by hand) applies nothing — the ledger leg is the
+     * accounting truth either way.
+     */
+    protected function allocateDeductions(PayRun $run): void
+    {
+        foreach ($run->payslips()->where('deduction', '>', 0)->get() as $payslip) {
+            $capacity = (float) $payslip->deduction;
+            foreach ($this->outstandingAdvances($run, $payslip) as $advance) {
+                if ($capacity <= 0) {
+                    break;
+                }
+
+                $applied = min($capacity, $advance->outstandingAmount());
+                $advance->forceFill([
+                    'recovered_amount' => round((float) $advance->recovered_amount + $applied, 2),
+                ])->save();
+                AdvanceApplication::create([
+                    'advance_id' => $advance->id,
+                    'payslip_id' => $payslip->id,
+                    'amount' => $applied,
+                ]);
+                $capacity -= $applied;
+            }
+        }
+    }
+
+    /**
+     * The mirror of allocateDeductions() for a reversal: release the
+     * applications this run's payslips recorded — the exact amounts
+     * the run applied, never the payslip's whole deduction, which can
+     * exceed what was allocated (a hand-typed deduction later
+     * reversed would otherwise strip a later run's recovery).
+     */
+    protected function releaseDeductions(PayRun $run): void
+    {
+        $payslipIds = $run->payslips()->pluck('id');
+
+        AdvanceApplication::query()
+            ->whereIn('payslip_id', $payslipIds)
+            ->with('advance')
+            ->get()
+            ->each(function (AdvanceApplication $application) {
+                $advance = $application->advance;
+                $advance->forceFill([
+                    'recovered_amount' => round(max(0.0, (float) $advance->recovered_amount - (float) $application->amount), 2),
+                ])->save();
+                $application->delete();
+            });
+    }
+
+    /**
+     * @return list<EmployeeAdvance>
+     */
+    protected function outstandingAdvances(PayRun $run, Payslip $payslip): array
+    {
+        return EmployeeAdvance::query()
+            ->where('entity_id', $run->entity_id)
+            ->where('employee_id', $payslip->employee_id)
+            ->outstanding()
+            ->orderBy('id')
+            ->get()
+            ->all();
     }
 
     /**
@@ -545,7 +652,8 @@ class PayrollService
 
     /**
      * Reverse a processed run: mirror the three journals back out and
-     * return the run to draft (payslips kept for editing).
+     * return the run to draft (payslips kept for editing). The
+     * advances its deductions absorbed return to outstanding.
      */
     public function reverse(PayRun $run): PayRun
     {
@@ -557,6 +665,14 @@ class PayrollService
         $this->assertDatePostable($run->payment_date, $entity, 'payment date');
 
         return DB::transaction(function () use ($run) {
+            // The same entity-row lock process() holds: a reversal's
+            // release of advance applications serialises against any
+            // concurrent run allocating them.
+            Entity::withoutGlobalScope(EntityScope::class)
+                ->whereKey($run->entity_id)
+                ->lockForUpdate()
+                ->first();
+
             foreach (['ifrs_payment_transaction_id', 'ifrs_super_transaction_id', 'ifrs_transaction_id'] as $column) {
                 if ($run->{$column}) {
                     IfrsPosting::reverseTransaction(
@@ -567,6 +683,10 @@ class PayrollService
                     );
                 }
             }
+
+            // The mirrored journals take the deduction legs back out,
+            // so the advances they absorbed return to outstanding.
+            $this->releaseDeductions($run);
 
             $run->forceFill([
                 'status' => PayRun::STATUS_DRAFT,

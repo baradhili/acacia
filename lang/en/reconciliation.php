@@ -142,4 +142,18 @@ return [
         'refund_submit' => 'Post refund and match',
     ],
 
+    // The employee-advance card on the match screen: a personal spend
+    // the business account paid, booked as a debt the staff member
+    // owes and recovered from their next pay run.
+    'advance' => [
+        'title' => 'Record as an employee advance',
+        'intro' => 'For a personal spend that landed on the business account — money the employee now owes. The journal (Dr Employee Advances / Cr bank) is dated the bank line\'s date and this line matches to it; the pay run screen shows the outstanding balance, and a payslip deduction on the next run recovers it.',
+        'employee' => 'Employee',
+        'bank_account' => 'From bank account',
+        'notes' => 'Notes (optional)',
+        'notes_placeholder' => 'e.g. personal card spend 6 Oct — recovering next pay run',
+        'submit' => 'Post advance and match',
+        'posted' => 'Advance posted and matched — the debt shows on the next pay run, recovered by a payslip deduction.',
+    ],
+
 ];

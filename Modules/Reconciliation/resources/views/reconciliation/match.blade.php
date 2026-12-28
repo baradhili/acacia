@@ -305,6 +305,52 @@
         </div>
     @endif
 
+    @if ($transaction->type === \Modules\Reconciliation\Models\BankTransaction::TYPE_DEBIT && $employees->isNotEmpty())
+        <div class="bg-white rounded-lg shadow p-6 mb-6">
+            <h2 class="text-lg font-semibold text-gray-800 mb-1">{{ __('reconciliation.advance.title') }}</h2>
+            <p class="text-sm text-gray-500 mb-4">{{ __('reconciliation.advance.intro') }}</p>
+            <form action="{{ route('reconciliation.employee-advance', $transaction) }}" method="POST" class="flex flex-wrap items-end gap-3">
+                @csrf
+                <div>
+                    <label for="advance_employee_id" class="block text-sm font-medium text-gray-700 mb-1">
+                        {{ __('reconciliation.advance.employee') }}
+                    </label>
+                    <select name="employee_id" id="advance_employee_id" required
+                        class="rounded-md border-gray-300 shadow-xs focus:border-indigo-500 focus:ring-indigo-500">
+                        @foreach ($employees as $employee)
+                            <option value="{{ $employee->id }}" @selected(old('employee_id') == $employee->id)>{{ $employee->name }}</option>
+                        @endforeach
+                    </select>
+                </div>
+                <div>
+                    <label for="advance_bank_account_id" class="block text-sm font-medium text-gray-700 mb-1">
+                        {{ __('reconciliation.advance.bank_account') }}
+                    </label>
+                    <select name="bank_account_id" id="advance_bank_account_id" required
+                        class="rounded-md border-gray-300 shadow-xs focus:border-indigo-500 focus:ring-indigo-500">
+                        @foreach ($bankAccounts as $account)
+                            <option value="{{ $account->id }}" @selected(old('bank_account_id') == $account->id)>{{ $account->code }} — {{ $account->name }}</option>
+                        @endforeach
+                    </select>
+                </div>
+                <div class="flex-1 min-w-[240px]">
+                    <label for="advance_notes" class="block text-sm font-medium text-gray-700 mb-1">
+                        {{ __('reconciliation.advance.notes') }}
+                    </label>
+                    <input type="text" name="notes" id="advance_notes" maxlength="500" value="{{ old('notes') }}"
+                        placeholder="{{ __('reconciliation.advance.notes_placeholder') }}"
+                        class="w-full rounded-md border-gray-300 shadow-xs focus:border-indigo-500 focus:ring-indigo-500">
+                </div>
+                <button type="submit"
+                    class="px-4 py-2 bg-indigo-600 text-white text-sm font-medium rounded-md hover:bg-indigo-700">
+                    {{ __('reconciliation.advance.submit') }}
+                </button>
+                @error('employee_id') <p class="text-xs text-red-600">{{ $message }}</p> @enderror
+                @error('bank_account_id') <p class="text-xs text-red-600">{{ $message }}</p> @enderror
+            </form>
+        </div>
+    @endif
+
     @if ($bankAccounts->isNotEmpty())
         <div class="bg-white rounded-lg shadow p-6 mb-6">
             <h2 class="text-lg font-semibold text-gray-800 mb-1">{{

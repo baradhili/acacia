@@ -33,6 +33,10 @@ return [
         'super_payable' => env('PAYROLL_SUPER_PAYABLE_ACCOUNT_CODE', 2220),
         // Net pay owed to employees between accrual and payment.
         'wages_payable' => env('PAYROLL_WAGES_PAYABLE_ACCOUNT_CODE', 2235),
+        // Staff advances awaiting recovery — money the business paid on
+        // an employee's behalf (a personal spend on the company card,
+        // say). A pay run's deductions clear it.
+        'employee_advances' => env('PAYROLL_EMPLOYEE_ADVANCES_ACCOUNT_CODE', 470),
         'bank' => env('PAYROLL_BANK_ACCOUNT_CODE', 320),
     ],
 
