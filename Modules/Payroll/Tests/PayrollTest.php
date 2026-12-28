@@ -598,6 +598,66 @@ class PayrollTest extends TestCase
         $this->assertSame(0, AdvanceApplication::count());
     }
 
+    public function test_a_deduction_absorbing_the_whole_net_posts_no_payment_journal(): void
+    {
+        // The deduction takes the entire net: nothing leaves the
+        // bank, so no payment journal exists to post (a zero-leg
+        // journal cannot), and the run carries a null payment
+        // transaction id.
+        $jane = $this->employee();
+        EmployeeAdvance::create([
+            'entity_id' => $this->entity->id,
+            'employee_id' => $jane->id,
+            'amount' => 2946.00,
+            'description' => 'Personal card spend',
+        ]);
+
+        $run = $this->payroll->createRun([
+            'frequency' => 'fortnightly',
+            'period_start' => '2026-09-01',
+            'period_end' => '2026-09-14',
+            'payment_date' => '2026-09-15',
+        ]);
+        $this->payroll->addPayslip($run, $jane, 76, null, 2946.00);
+
+        $this->payroll->process($run);
+
+        $this->assertEquals(0.0, (float) $run->payslips()->first()->net_pay);
+        $this->assertNull($run->ifrs_payment_transaction_id);
+        $this->assertEquals(3800.0, $this->balance(5100));
+        $this->assertEquals(-854.0, $this->balance(2210));
+        $this->assertEquals(0.0, $this->balance(2235));
+        $this->assertEquals(-2946.0, $this->balance(470));
+        $this->assertEquals(0.0, $this->balance(320));
+
+        // And the reversal mirrors what was posted.
+        $this->payroll->reverse($run);
+        foreach ([5100, 2210, 470, 320] as $code) {
+            $this->assertEquals(0.0, $this->balance($code));
+        }
+    }
+
+    public function test_an_employee_with_an_advance_refuses_deletion(): void
+    {
+        // The advance is a live debt the books carry — deleting the
+        // payee would retire it silently (the FK restricts; this is
+        // the message the restriction deserves).
+        $jane = $this->employee();
+        EmployeeAdvance::create([
+            'entity_id' => $this->entity->id,
+            'employee_id' => $jane->id,
+            'amount' => 11.50,
+            'description' => 'Personal card spend',
+        ]);
+
+        $this->actingAs($this->admin())
+            ->delete(route('payroll.employees.destroy', $jane))
+            ->assertRedirect()
+            ->assertSessionHas('error');
+
+        $this->assertNotNull($jane->fresh());
+    }
+
     public function test_reversing_a_run_restores_the_balances(): void
     {
         $jane = $this->employee();

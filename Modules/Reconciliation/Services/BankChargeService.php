@@ -38,6 +38,15 @@ class BankChargeService
     /** Journal (and idempotency) reference prefix, the XFER/PAYSET precedent. */
     public const REFERENCE_PREFIX = 'BANKCHG-';
 
+    /**
+     * The sibling recorders' journal prefixes keyed to the same bank
+     * line id — a line they already recorded refuses here, so a
+     * re-classification after an unmatch can never move the bank
+     * twice (an advance line recorded over as fees would leave the
+     * debt outstanding AND the bank moved again).
+     */
+    protected const FOREIGN_PREFIXES = ['XFER-', 'PAYSET-', 'EMPADV-'];
+
     public function __construct(protected PeriodLockService $locks) {}
 
     /**
@@ -134,6 +143,11 @@ class BankChargeService
 
             $journal = null;
             if ($leg === null) {
+                // A sibling recorder may hold the journal instead —
+                // recording a charge over it would move the bank
+                // twice. Reverse that journal first.
+                $this->assertNoForeignRecorder($entity, $line);
+
                 IfrsPosting::ensureReportingPeriod($date, $entity);
 
                 $accounts = $this->accounts($entity);
@@ -242,6 +256,41 @@ class BankChargeService
         }
 
         return $leg;
+    }
+
+    /**
+     * Refuse a line a sibling recorder already holds a live journal
+     * for (transfer, payroll liability settlement, employee advance):
+     * unmatch returns the line to pending without removing that
+     * journal, and recording a charge over it would move the bank
+     * twice. Split journals extend the base reference (-2, -3...),
+     * and a journal carrying its -REV reversal mirror is dead — the
+     * books no longer hold it, so the line is free.
+     */
+    protected function assertNoForeignRecorder($entity, BankTransaction $line): void
+    {
+        $references = Transaction::withoutGlobalScope(EntityScope::class)
+            ->where('entity_id', $entity->id)
+            ->where(function ($query) use ($line) {
+                foreach (self::FOREIGN_PREFIXES as $prefix) {
+                    $base = $prefix.$line->id;
+                    $query->orWhere(function ($q) use ($base) {
+                        $q->where('reference', $base)
+                            ->orWhere('reference', 'like', $base.'-%');
+                    });
+                }
+            })
+            ->pluck('reference');
+
+        $live = $references
+            ->reject(fn (string $reference) => str_ends_with($reference, '-REV'))
+            ->reject(fn (string $reference) => $references->contains($reference.'-REV'));
+
+        if ($live->isNotEmpty()) {
+            throw new \InvalidArgumentException(__('reconciliation.interest_fees.error_recorded_elsewhere', [
+                'reference' => $live->first(),
+            ]));
+        }
     }
 
     /**

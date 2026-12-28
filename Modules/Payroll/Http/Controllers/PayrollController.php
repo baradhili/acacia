@@ -4,6 +4,7 @@ namespace Modules\Payroll\Http\Controllers;
 
 use App\Http\Controllers\Controller;
 use Illuminate\Http\Request;
+use Illuminate\Support\Facades\DB;
 use Illuminate\Validation\Rule;
 use Modules\Payroll\Models\Employee;
 use Modules\Payroll\Models\EmployeeAdvance;
@@ -125,16 +126,37 @@ class PayrollController extends Controller
         return redirect()->route('payroll.runs.show', $run)->with('success', 'Payslip added for '.$employee->name.'.');
     }
 
+    /**
+     * Remove a payslip from a draft run. The payslip must belong to
+     * THIS run (the route's pairing is not enforced by binding, and a
+     * wrong-parent delete would cascade away another run's advance
+     * applications without releasing their recoveries), and the
+     * deletion serialises against processing under the run's row
+     * lock.
+     */
     public function removePayslip(Request $request, PayRun $run, Payslip $payslip)
     {
-        if ($run->isProcessed()) {
-            return redirect()->route('payroll.runs.show', $run)
-                ->with('error', 'This pay run is already processed — reverse it to edit.');
-        }
+        return DB::transaction(function () use ($run, $payslip) {
+            // The authoritative instance under its row lock: a
+            // concurrent process()/reverse() commits either fully
+            // before or fully after this deletion, never between its
+            // reads.
+            $run = PayRun::whereKey($run->id)->lockForUpdate()->firstOrFail();
 
-        $payslip->delete();
+            if ($payslip->pay_run_id !== $run->id) {
+                return redirect()->route('payroll.runs.show', $run)
+                    ->with('error', __('payroll.runs.error_foreign_payslip'));
+            }
 
-        return redirect()->route('payroll.runs.show', $run)->with('success', 'Payslip removed.');
+            if ($run->isProcessed()) {
+                return redirect()->route('payroll.runs.show', $run)
+                    ->with('error', 'This pay run is already processed — reverse it to edit.');
+            }
+
+            $payslip->delete();
+
+            return redirect()->route('payroll.runs.show', $run)->with('success', 'Payslip removed.');
+        });
     }
 
     public function process(Request $request, PayRun $run)

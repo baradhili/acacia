@@ -14,6 +14,7 @@ use IFRS\Transactions\JournalEntry;
 use Illuminate\Support\Collection;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Log;
+use Illuminate\Support\Facades\Schema;
 use Modules\Payroll\Models\Employee;
 use Modules\Payroll\Models\EmployeeAdvance;
 use Modules\Reconciliation\Models\BankTransaction;
@@ -43,6 +44,14 @@ class EmployeeAdvanceService
     /** Journal (and idempotency) reference prefix, the XFER/PAYSET precedent. */
     public const REFERENCE_PREFIX = 'EMPADV-';
 
+    /**
+     * The sibling recorders' journal prefixes keyed to the same bank
+     * line id — a line they already recorded refuses here, so a
+     * re-classification after an unmatch can never move the bank
+     * twice.
+     */
+    protected const FOREIGN_PREFIXES = ['XFER-', 'PAYSET-', 'BANKCHG-'];
+
     public function __construct(protected PeriodLockService $locks) {}
 
     /**
@@ -50,14 +59,15 @@ class EmployeeAdvanceService
      * empty when Payroll is not enabled (its provider never merged
      * the config the guard keys on; classes stay autoloadable with
      * the module off, so class_exists alone would query a table that
-     * may not exist), when no entity resolves, or while its tables
-     * are still migrating. The card hides with it.
+     * may not exist), when no entity resolves, or while the advance
+     * storage itself has not migrated (the card would offer a
+     * posting that cannot complete). The card hides with it.
      *
      * @return Collection<int, Employee>
      */
     public function employees($entity)
     {
-        if ($entity === null || ! $this->payrollAvailable() || ! class_exists(Employee::class)) {
+        if ($entity === null || ! $this->payrollAvailable() || ! $this->storageReady() || ! class_exists(Employee::class)) {
             return collect();
         }
 
@@ -81,6 +91,18 @@ class EmployeeAdvanceService
     protected function payrollAvailable(): bool
     {
         return config('payroll.accounts.employee_advances') !== null;
+    }
+
+    /**
+     * Whether the advance storage has migrated on this install.
+     */
+    protected function storageReady(): bool
+    {
+        try {
+            return Schema::hasTable('employee_advances');
+        } catch (\Throwable) {
+            return false;
+        }
     }
 
     /**
@@ -111,33 +133,35 @@ class EmployeeAdvanceService
      */
     public function record(BankTransaction $line, int $bankAccountId, int $employeeId, ?string $notes = null): BankTransaction
     {
+        // User-facing: the controller flashes every refusal here onto
+        // the match screen, so the messages ride the translator.
         if ($line->status !== BankTransaction::STATUS_PENDING) {
-            throw new \InvalidArgumentException('Only a pending bank line can record an employee advance.');
+            throw new \InvalidArgumentException(__('reconciliation.advance.error_pending'));
         }
 
         if ($line->type !== BankTransaction::TYPE_DEBIT) {
-            throw new \InvalidArgumentException('Only a money-out line can record an employee advance — money the bank paid out on the employee\'s behalf.');
+            throw new \InvalidArgumentException(__('reconciliation.advance.error_debit'));
         }
 
-        if (! class_exists(EmployeeAdvance::class) || ! $this->payrollAvailable()) {
-            throw new \InvalidArgumentException('The Payroll module is required to track employee advances.');
+        if (! class_exists(EmployeeAdvance::class) || ! $this->payrollAvailable() || ! $this->storageReady()) {
+            throw new \InvalidArgumentException(__('reconciliation.advance.error_payroll'));
         }
 
         $entity = IfrsPosting::resolveEntity();
         if ($entity === null) {
-            throw new \InvalidArgumentException('No IFRS entity is configured.');
+            throw new \InvalidArgumentException(__('reconciliation.advance.error_entity'));
         }
 
         if ($line->currency !== $entity->currency?->currency_code) {
-            throw new \InvalidArgumentException(
-                "The line is in {$line->currency} but the books are kept in ".($entity->currency?->currency_code ?? '?')
-                .' — advance journals only post in the entity\'s currency.'
-            );
+            throw new \InvalidArgumentException(__('reconciliation.advance.error_currency', [
+                'line' => $line->currency,
+                'books' => $entity->currency?->currency_code ?? '?',
+            ]));
         }
 
         $amount = round(abs((float) $line->amount), 2);
         if ($amount < 0.005) {
-            throw new \InvalidArgumentException('The line has no amount to record.');
+            throw new \InvalidArgumentException(__('reconciliation.advance.error_amount'));
         }
 
         // EntityScope off, entity filtered explicitly — the scope
@@ -148,7 +172,7 @@ class EmployeeAdvanceService
             ->whereKey($bankAccountId)
             ->first();
         if (! $bankAccount || $bankAccount->account_type !== Account::BANK) {
-            throw new \InvalidArgumentException('Pick a bank account from the chart of accounts.');
+            throw new \InvalidArgumentException(__('reconciliation.advance.error_bank_account'));
         }
 
         $employee = Employee::query()
@@ -156,7 +180,7 @@ class EmployeeAdvanceService
             ->whereKey($employeeId)
             ->first();
         if (! $employee) {
-            throw new \InvalidArgumentException('Pick an employee from this entity\'s payroll.');
+            throw new \InvalidArgumentException(__('reconciliation.advance.error_employee'));
         }
 
         $date = Carbon::parse($line->transaction_date)->startOfDay();
@@ -168,7 +192,7 @@ class EmployeeAdvanceService
             // a second journal for the same line.
             $line = BankTransaction::whereKey($line->id)->lockForUpdate()->firstOrFail();
             if ($line->status !== BankTransaction::STATUS_PENDING) {
-                throw new \InvalidArgumentException('Only a pending bank line can record an employee advance.');
+                throw new \InvalidArgumentException(__('reconciliation.advance.error_pending'));
             }
 
             // The journal this line needs may already be posted: an
@@ -179,6 +203,12 @@ class EmployeeAdvanceService
 
             $journal = null;
             if ($leg === null) {
+                // A sibling recorder may hold the journal instead: the
+                // same unmatch leaves a transfer, charge or liability
+                // settlement alive, and re-classifying here would move
+                // the bank twice. Reverse that journal first.
+                $this->assertNoForeignRecorder($entity, $line);
+
                 IfrsPosting::ensureReportingPeriod($date, $entity);
 
                 $advances = $this->advancesAccount($entity);
@@ -209,7 +239,7 @@ class EmployeeAdvanceService
                     ->orderBy('id')
                     ->first();
                 if ($leg === null) {
-                    throw new \InvalidArgumentException('The advance journal posted without a bank leg — nothing to reconcile against.');
+                    throw new \InvalidArgumentException(__('reconciliation.advance.error_bank_leg'));
                 }
             }
 
@@ -234,9 +264,9 @@ class EmployeeAdvanceService
             // onto someone else's balance.
             $advance = EmployeeAdvance::firstOrNew(['bank_transaction_id' => $line->id]);
             if ($advance->exists && (int) $advance->employee_id !== (int) $employee->id) {
-                throw new \InvalidArgumentException(
-                    "This line's advance already belongs to {$advance->employee?->name}, and a recorded debt cannot be re-assigned from the match screen — re-record it under their name."
-                );
+                throw new \InvalidArgumentException(__('reconciliation.advance.error_reassignment', [
+                    'name' => $advance->employee?->name,
+                ]));
             }
             $advance->fill([
                 'entity_id' => $entity->id,
@@ -297,12 +327,46 @@ class EmployeeAdvanceService
             ->first();
 
         if ($leg === null) {
-            throw new \InvalidArgumentException(
-                'This line already posted an advance journal (unmatching does not remove it) — match to its own bank account, or reverse the journal first.'
-            );
+            throw new \InvalidArgumentException(__('reconciliation.advance.error_own_account'));
         }
 
         return $leg;
+    }
+
+    /**
+     * Refuse a line a sibling recorder already holds a live journal
+     * for (transfer, payroll liability settlement, bank charge):
+     * unmatch returns the line to pending without removing that
+     * journal, and recording an advance over it would move the bank
+     * twice while the first classification's legs linger
+     * unreconciled. Split journals extend the base reference (-2,
+     * -3...), and a journal carrying its -REV reversal mirror is
+     * dead — the books no longer hold it, so the line is free.
+     */
+    protected function assertNoForeignRecorder($entity, BankTransaction $line): void
+    {
+        $references = Transaction::withoutGlobalScope(EntityScope::class)
+            ->where('entity_id', $entity->id)
+            ->where(function ($query) use ($line) {
+                foreach (self::FOREIGN_PREFIXES as $prefix) {
+                    $base = $prefix.$line->id;
+                    $query->orWhere(function ($q) use ($base) {
+                        $q->where('reference', $base)
+                            ->orWhere('reference', 'like', $base.'-%');
+                    });
+                }
+            })
+            ->pluck('reference');
+
+        $live = $references
+            ->reject(fn (string $reference) => str_ends_with($reference, '-REV'))
+            ->reject(fn (string $reference) => $references->contains($reference.'-REV'));
+
+        if ($live->isNotEmpty()) {
+            throw new \InvalidArgumentException(__('reconciliation.advance.error_recorded_elsewhere', [
+                'reference' => $live->first(),
+            ]));
+        }
     }
 
     /**
@@ -312,14 +376,16 @@ class EmployeeAdvanceService
     protected function assertDatePostable(Carbon $date): void
     {
         if ($this->locks->isDateLocked($date)) {
-            throw new \InvalidArgumentException("The advance date falls in a locked period ({$date->toDateString()}).");
+            throw new \InvalidArgumentException(__('reconciliation.advance.error_locked', [
+                'date' => $date->toDateString(),
+            ]));
         }
 
         $entity = IfrsPosting::resolveEntity();
         if ($entity !== null && $this->locks->isDateBlocked($date, $entity)) {
             throw new \InvalidArgumentException(
                 $this->locks->dateBlockedMessage($date, $entity)
-                ?? "The advance date falls in a closed financial year ({$date->toDateString()})."
+                ?? __('reconciliation.advance.error_closed', ['date' => $date->toDateString()])
             );
         }
     }

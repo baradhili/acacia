@@ -13,11 +13,14 @@ use IFRS\Models\Ledger;
 use IFRS\Models\ReportingPeriod;
 use IFRS\Models\Transaction;
 use Illuminate\Foundation\Testing\RefreshDatabase;
+use Illuminate\Support\Facades\Schema;
 use Modules\Payroll\Models\Employee;
 use Modules\Payroll\Models\EmployeeAdvance;
 use Modules\Payroll\Services\PayrollService;
 use Modules\Reconciliation\Models\BankTransaction;
 use Modules\Reconciliation\Models\ReconciliationHistory;
+use Modules\Reconciliation\Services\BankChargeService;
+use Modules\Reconciliation\Services\BankTransferService;
 use Modules\Reconciliation\Services\EmployeeAdvanceService;
 use Modules\Reconciliation\Services\ReconciliationService;
 use Tests\TestCase;
@@ -281,6 +284,88 @@ class EmployeeAdvanceTest extends TestCase
         $this->assertTrue($line->refresh()->isMatched());
     }
 
+    public function test_a_line_recorded_as_bank_fees_refuses_re_recording_as_an_advance(): void
+    {
+        // Unmatch leaves the fee journal alive; recording an advance
+        // over it would move the bank twice and leave the fee legs
+        // lingering unreconciled. Reverse that journal first.
+        $jane = $this->employee();
+        $line = $this->personalSpendLine();
+        app(BankChargeService::class)->record($line, $this->operating->id);
+
+        app(ReconciliationService::class)->unlinkTransaction($line->refresh());
+
+        try {
+            $this->service->record($line->refresh(), $this->operating->id, $jane->id);
+            $this->fail('Re-recording a sibling recorder\'s line as an advance must refuse.');
+        } catch (\InvalidArgumentException $e) {
+            $this->assertStringContainsString('already has a recorded journal', $e->getMessage());
+        }
+
+        $this->assertSame(BankTransaction::STATUS_PENDING, $line->refresh()->status);
+        $this->assertCount(0, EmployeeAdvance::get());
+    }
+
+    public function test_a_line_recorded_as_an_advance_refuses_re_recording_as_bank_fees(): void
+    {
+        // The mirror: the advance journal (and the debt it carries)
+        // survive an unmatch — recording fees over the same line
+        // would double-move the bank and leave the advance
+        // outstanding against a second posting.
+        $jane = $this->employee();
+        $line = $this->personalSpendLine();
+        $this->service->record($line, $this->operating->id, $jane->id);
+
+        app(ReconciliationService::class)->unlinkTransaction($line->refresh());
+
+        try {
+            app(BankChargeService::class)->record($line->refresh(), $this->operating->id);
+            $this->fail('Re-recording an advance line as bank fees must refuse.');
+        } catch (\InvalidArgumentException $e) {
+            $this->assertStringContainsString('already has a recorded journal', $e->getMessage());
+        }
+
+        $this->assertSame(BankTransaction::STATUS_PENDING, $line->refresh()->status);
+        $this->assertCount(1, EmployeeAdvance::get());
+    }
+
+    public function test_the_card_hides_while_the_advance_storage_has_not_migrated(): void
+    {
+        // Payroll's tables can exist while the advance storage lags a
+        // migration behind (module enabled, migrations pending): the
+        // card must not offer a posting that cannot complete.
+        Schema::drop('employee_advances');
+
+        $this->assertTrue($this->service->employees($this->entity)->isEmpty());
+
+        $this->actingAs($this->user)
+            ->get(route('reconciliation.match', $this->personalSpendLine()))
+            ->assertOk()
+            ->assertDontSee(__('reconciliation.advance.title'), false);
+    }
+
+    public function test_a_reversed_transfer_journal_frees_the_line_for_an_advance(): void
+    {
+        // A transfer recorded over a personal spend, then reversed from
+        // the unreconciled-movements panel: the -REV mirror killed
+        // the books' movement, so the line is free to be recorded as
+        // the advance it actually was — the guard looks at live
+        // journals, not dead ones.
+        $jane = $this->employee();
+        $line = $this->personalSpendLine();
+
+        $transfers = app(BankTransferService::class);
+        $transfers->record($line, $this->operating->id, null, 'Recorded in error');
+        $transfers->reverse((int) Transaction::query()->where('reference', 'XFER-'.$line->id)->value('id'));
+
+        app(ReconciliationService::class)->unlinkTransaction($line->refresh());
+
+        $this->service->record($line->refresh(), $this->operating->id, $jane->id);
+
+        $this->assertTrue($line->refresh()->isMatched());
+        $this->assertCount(1, EmployeeAdvance::get());
+    }
+
     public function test_a_disabled_payroll_module_hides_and_refuses_the_card(): void
     {
         // The config guard: Payroll's provider merges its config only
@@ -301,7 +386,7 @@ class EmployeeAdvanceTest extends TestCase
             $this->service->record($this->personalSpendLine(), $this->operating->id, $this->employee()->id);
             $this->fail('Recording an advance without the Payroll module must refuse.');
         } catch (\InvalidArgumentException $e) {
-            $this->assertStringContainsString('Payroll module is required', $e->getMessage());
+            $this->assertSame(__('reconciliation.advance.error_payroll'), $e->getMessage());
         }
     }
 

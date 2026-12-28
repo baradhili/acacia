@@ -380,38 +380,54 @@ class PayrollService
      * Add or refresh an employee's payslip on a draft run (one per
      * employee per run). The deduction is a post-tax recovery out of
      * net pay (an advance being paid back, say) — it must leave net
-     * pay non-negative, or nothing is saved.
+     * pay non-negative, or nothing is saved. The edit serialises
+     * against processing under the run's row lock, so a payslip can
+     * never change between process()'s sums and its journals.
      */
     public function addPayslip(PayRun $run, Employee $employee, ?float $hours = null, ?float $grossOverride = null, ?float $deduction = null, ?string $notes = null): Payslip
     {
-        if ($run->isProcessed()) {
-            throw new \InvalidArgumentException('This pay run is already processed — reverse it to edit.');
-        }
+        return DB::transaction(function () use ($run, $employee, $hours, $grossOverride, $deduction, $notes) {
+            // The authoritative instance under its row lock — the
+            // outer status check alone could read a stale model while
+            // process() commits.
+            $run = PayRun::whereKey($run->id)->lockForUpdate()->firstOrFail();
+            if ($run->isProcessed()) {
+                throw new \InvalidArgumentException('This pay run is already processed — reverse it to edit.');
+            }
 
-        $figures = $this->computePayslip($employee, $run, $hours, $grossOverride);
-        $deduction = round(max(0.0, $deduction ?? 0.0), 2);
-        $figures['net_pay'] = round($figures['net_pay'] - $deduction, 2);
+            $figures = $this->computePayslip($employee, $run, $hours, $grossOverride);
+            $deduction = round(max(0.0, $deduction ?? 0.0), 2);
+            $figures['net_pay'] = round($figures['net_pay'] - $deduction, 2);
 
-        if ($figures['net_pay'] < 0) {
-            throw new \InvalidArgumentException(
-                'The deduction exceeds net pay — a payslip cannot pay out negative net.'
+            if ($figures['net_pay'] < 0) {
+                // User-facing: the controller flashes exception messages
+                // on this screen's path.
+                throw new \InvalidArgumentException(
+                    __('payroll.runs.error_deduction_net')
+                );
+            }
+
+            return Payslip::updateOrCreate(
+                ['pay_run_id' => $run->id, 'employee_id' => $employee->id],
+                $figures + [
+                    'deduction' => $deduction,
+                    'is_closely_linked' => (bool) $employee->is_closely_linked,
+                    'is_personal_services' => (bool) $employee->is_personal_services,
+                    'notes' => $notes,
+                ],
             );
-        }
-
-        return Payslip::updateOrCreate(
-            ['pay_run_id' => $run->id, 'employee_id' => $employee->id],
-            $figures + [
-                'deduction' => $deduction,
-                'is_closely_linked' => (bool) $employee->is_closely_linked,
-                'is_personal_services' => (bool) $employee->is_personal_services,
-                'notes' => $notes,
-            ],
-        );
+        });
     }
 
     /**
      * Process a draft run: post the three journals and stamp the run.
-     * Locked or closed payment dates refuse before anything posts.
+     * Locked or closed payment dates refuse before anything posts. The
+     * run is re-read and its totals summed under the transaction's
+     * locks — one authoritative snapshot for the journals, the
+     * deduction allocation and the processed stamp, so a draft edit
+     * can never slip between the reads. A deduction that absorbs the
+     * whole net posts no payment journal (nothing leaves the bank);
+     * the run then carries a null payment transaction id.
      */
     public function process(PayRun $run): PayRun
     {
@@ -426,29 +442,42 @@ class PayrollService
         $entity = IfrsPosting::resolveEntity();
         $this->assertDatePostable($run->payment_date, $entity, 'payment date');
 
-        $gross = round((float) $run->payslips()->sum('gross'), 2);
-        $payg = round((float) $run->payslips()->sum('payg_withheld'), 2);
-        $super = round((float) $run->payslips()->sum('super'), 2);
-        $deduction = round((float) $run->payslips()->sum('deduction'), 2);
-        $net = round($gross - $payg - $deduction, 2);
+        return DB::transaction(function () use ($run, $entity) {
+            // The authoritative instance under its own row lock: a
+            // request racing another process/reverse re-reads the
+            // pointers this instance actually owns, never the stale
+            // copies a caller's model may hold.
+            $current = PayRun::whereKey($run->id)->lockForUpdate()->firstOrFail();
+            if ($current->isProcessed()) {
+                throw new \InvalidArgumentException('This pay run is already processed.');
+            }
 
-        return DB::transaction(function () use ($run, $entity, $gross, $payg, $super, $net, $deduction) {
             // The entity-row lock createRun's seeding and the BAS
             // settlement take, held to commit: concurrent runs
-            // serialise here, so the advance allocations below (and
-            // the PSI staleness check inside) can never interleave a
-            // read-modify-write.
+            // serialise here, so the sums below and the advance
+            // allocations (and the PSI staleness check inside) can
+            // never interleave a read-modify-write.
             Entity::withoutGlobalScope(EntityScope::class)
                 ->whereKey($entity->id)
                 ->lockForUpdate()
                 ->first();
+
+            // The posting figures are summed under the locks, not
+            // before the transaction: a draft edit committing early
+            // would otherwise leave the journals and the allocations
+            // disagreeing about the same payslips.
+            $gross = round((float) $current->payslips()->sum('gross'), 2);
+            $payg = round((float) $current->payslips()->sum('payg_withheld'), 2);
+            $super = round((float) $current->payslips()->sum('super'), 2);
+            $deduction = round((float) $current->payslips()->sum('deduction'), 2);
+            $net = round($gross - $payg - $deduction, 2);
 
             // A psi_residual payslip was computed when it was seeded;
             // the requirement may have moved since (another run
             // processed, a run reversed, an invoice cancelled). Under
             // the same entity lock as seeding, refuse one that now
             // exceeds the remainder.
-            $this->assertPsiResidualsWithinRemainder($run, $entity);
+            $this->assertPsiResidualsWithinRemainder($current, $entity);
 
             $wages = $this->account($entity, 'wages_expense');
             $superExpense = $this->accountOrCreate($entity, 'super_expense', Account::OPERATING_EXPENSE, 'Superannuation Expense');
@@ -461,41 +490,48 @@ class PayrollService
             // 1. Wages accrual: Dr Salaries & Wages (gross) against the
             //    withheld PAYG, the net owed to employees, and any
             //    advances a deduction is paying back.
-            $accrual = $this->postJournal($run, $entity, $wages, false, [
+            $accrual = $this->postJournal($current, $entity, $wages, false, [
                 [$paygAccount, $payg],
                 [$wagesPayable, $net],
                 [$advances, $deduction],
             ], 'ACC');
 
             // 2. Super accrual: Dr Superannuation Expense / Cr payable.
-            $superJournal = $super > 0 ? $this->postJournal($run, $entity, $superExpense, false, [
+            $superJournal = $super > 0 ? $this->postJournal($current, $entity, $superExpense, false, [
                 [$superPayable, $super],
             ], 'SUP') : null;
 
-            // 3. Payment: Dr Wages Payable / Cr Bank for the net.
-            $payment = $this->postJournal($run, $entity, $bank, true, [
+            // 3. Payment: Dr Wages Payable / Cr Bank for the net —
+            //    skipped when a deduction absorbed it all (a
+            //    zero-leg journal cannot post).
+            $payment = $net > 0 ? $this->postJournal($current, $entity, $bank, true, [
                 [$wagesPayable, $net],
-            ], 'PAY');
+            ], 'PAY') : null;
 
-            $this->allocateDeductions($run);
+            $this->allocateDeductions($current);
 
-            $run->forceFill([
+            $current->forceFill([
                 'status' => PayRun::STATUS_PROCESSED,
                 'ifrs_transaction_id' => $accrual->id,
                 'ifrs_super_transaction_id' => $superJournal?->id,
-                'ifrs_payment_transaction_id' => $payment->id,
+                'ifrs_payment_transaction_id' => $payment?->id,
                 'processed_at' => now(),
                 'processed_by' => auth()->id(),
             ])->save();
 
             Log::info('Pay run processed', [
-                'pay_run_id' => $run->id,
+                'pay_run_id' => $current->id,
                 'gross' => $gross,
                 'payg' => $payg,
                 'super' => $super,
                 'deduction' => $deduction,
                 'net' => $net,
             ]);
+
+            // The caller keeps its own instance — bring it in step
+            // with what committed, so a process-then-reverse on the
+            // same model reads the pointers just posted.
+            $run->refresh();
 
             return $run;
         });
@@ -665,20 +701,31 @@ class PayrollService
         $this->assertDatePostable($run->payment_date, $entity, 'payment date');
 
         return DB::transaction(function () use ($run) {
+            // The authoritative instance under its own row lock: the
+            // journal pointers and the advance allocations a reversal
+            // touches must be the same processing instance — a request
+            // whose model predates a reverse-and-reprocess must never
+            // mirror the old journals while releasing the new cycle's
+            // recoveries.
+            $current = PayRun::whereKey($run->id)->lockForUpdate()->firstOrFail();
+            if (! $current->isProcessed()) {
+                throw new \InvalidArgumentException('Only processed runs can be reversed.');
+            }
+
             // The same entity-row lock process() holds: a reversal's
             // release of advance applications serialises against any
             // concurrent run allocating them.
             Entity::withoutGlobalScope(EntityScope::class)
-                ->whereKey($run->entity_id)
+                ->whereKey($current->entity_id)
                 ->lockForUpdate()
                 ->first();
 
             foreach (['ifrs_payment_transaction_id', 'ifrs_super_transaction_id', 'ifrs_transaction_id'] as $column) {
-                if ($run->{$column}) {
+                if ($current->{$column}) {
                     IfrsPosting::reverseTransaction(
-                        (int) $run->{$column},
-                        'Reversal of '.$run->label(),
-                        'PAYROLL-'.$run->id.'-REV',
+                        (int) $current->{$column},
+                        'Reversal of '.$current->label(),
+                        'PAYROLL-'.$current->id.'-REV',
                         throw: true,
                     );
                 }
@@ -686,9 +733,9 @@ class PayrollService
 
             // The mirrored journals take the deduction legs back out,
             // so the advances they absorbed return to outstanding.
-            $this->releaseDeductions($run);
+            $this->releaseDeductions($current);
 
-            $run->forceFill([
+            $current->forceFill([
                 'status' => PayRun::STATUS_DRAFT,
                 'ifrs_transaction_id' => null,
                 'ifrs_super_transaction_id' => null,
@@ -697,7 +744,11 @@ class PayrollService
                 'processed_by' => null,
             ])->save();
 
-            Log::info('Pay run reversed', ['pay_run_id' => $run->id]);
+            Log::info('Pay run reversed', ['pay_run_id' => $current->id]);
+
+            // The caller keeps its own instance — bring it in step
+            // with what committed.
+            $run->refresh();
 
             return $run;
         });

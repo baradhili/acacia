@@ -200,6 +200,33 @@ class PayrollRunHttpTest extends TestCase
         $this->assertFalse($advance->refresh()->isOutstanding());
     }
 
+    public function test_a_payslip_cannot_be_removed_through_another_run(): void
+    {
+        // The route's {run}/{payslip} pairing is not enforced by
+        // binding — a wrong-parent delete would cascade away another
+        // run's advance applications without releasing their
+        // recoveries. Refuse it.
+        $runA = $this->draftRunWithPayslip();
+        $payslip = $runA->payslips()->first();
+
+        $this->actingAs($this->admin())
+            ->post('/payroll/runs', [
+                'frequency' => 'fortnightly',
+                'period_start' => '2026-09-15',
+                'period_end' => '2026-09-28',
+                'payment_date' => '2026-09-29',
+            ])
+            ->assertRedirect();
+        $runB = PayRun::orderByDesc('id')->first();
+
+        $this->actingAs($this->admin())
+            ->delete("/payroll/runs/{$runB->id}/payslips/{$payslip->id}")
+            ->assertRedirect()
+            ->assertSessionHas('error');
+
+        $this->assertNotNull($payslip->fresh());
+    }
+
     public function test_payslips_leave_draft_runs_only(): void
     {
         $run = $this->draftRunWithPayslip();

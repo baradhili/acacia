@@ -7,6 +7,7 @@ use App\Rules\AuNumber;
 use App\Services\IfrsPosting;
 use Illuminate\Http\Request;
 use Modules\Payroll\Models\Employee;
+use Modules\Payroll\Models\EmployeeAdvance;
 use Modules\Payroll\Services\PayrollReportService;
 use Modules\Payroll\Services\PayrollService;
 
@@ -90,6 +91,15 @@ class PayrollEmployeeController extends Controller
         if ($employee->payslips()->exists()) {
             return redirect()->route('payroll.employees.index')
                 ->with('error', 'This payee has payslips — set them inactive instead of deleting.');
+        }
+
+        // An advance is a live debt the books still carry (Dr Employee
+        // Advances) — deleting the payee would orphan it with nobody to
+        // recover it from. The migration restricts the delete too; this
+        // is the message the restriction deserves.
+        if (class_exists(EmployeeAdvance::class) && $employee->advances()->exists()) {
+            return redirect()->route('payroll.employees.index')
+                ->with('error', __('payroll.employees.error_advance_delete'));
         }
 
         $employee->delete();

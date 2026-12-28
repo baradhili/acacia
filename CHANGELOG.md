@@ -29,6 +29,18 @@ serialise on the entity-row lock. The whole loop is tested end to
 end: bank line → advance → deduction → recovered → (reverse) →
 outstanding.
 
+Hardening from the PR review, same release: an employee carrying an
+advance refuses deletion (the FK restricts; the debt is theirs until
+paid back); a deduction absorbing the whole net posts no payment
+journal; process/reverse re-read the run and sum its payslips under
+the locks (no stale-pointer or mid-edit drift between the journals
+and the allocations); a payslip refuses removal through a run it does
+not belong to; the recorders refuse a line a sibling recorder already
+holds a journal for (an unmatch leaves that journal alive — recording
+over it would move the bank twice); the card hides while Payroll is
+disabled or its advance storage has not migrated; and the feature's
+new user-facing messages ride the translator.
+
 ## [Unreleased] — 2026-12-23
 
 ### Fixed — deploy: takeover left the Backups page locked out of its destination

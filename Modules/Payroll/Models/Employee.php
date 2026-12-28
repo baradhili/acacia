@@ -116,6 +116,11 @@ class Employee extends Model
         return $this->hasMany(Payslip::class);
     }
 
+    public function advances(): HasMany
+    {
+        return $this->hasMany(EmployeeAdvance::class);
+    }
+
     /**
      * PAYG withholding applies: employees and directors (director
      * fees are OTE and withhold like salary); contractors do not.

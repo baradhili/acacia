@@ -190,6 +190,15 @@ schema (migrations here are additive), and if it doesn't, the answer
 is `backups:restore`, not schema surgery. Rolling back again
 re-advances to the release you left.
 
+One caveat: rollback returns code, not feature state. A feature whose
+code keeps bookkeeping rows the old release cannot maintain should
+not be rolled back over its own data — normalise the data first, not
+just the run status (for the employee-advances release: reverse
+processed runs whose payslips carry deductions, and clear the
+deduction on retained draft payslips, before rolling back — the old
+code's process/reverse recompute net without the deduction and will
+mis-handle the advance balances the rows still hold).
+
 Old releases beyond `DEPLOY_KEEP` (default 5) are pruned after each
 deploy; the current and previous releases are never pruned.
 
