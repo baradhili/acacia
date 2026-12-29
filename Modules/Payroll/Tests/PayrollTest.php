@@ -847,7 +847,7 @@ class PayrollTest extends TestCase
             'payment_date' => '2026-09-15',
         ]);
 
-        $this->payroll->addPayslip($run, $jane, 76, null, null, 'Half the fortnight');
+        $this->payroll->addPayslip($run, $jane, 76, null, 5.00, 'Half the fortnight');
 
         $resubmitted = $this->payroll->addPayslip($run, $jane, null, null, 11.50);
 
