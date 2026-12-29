@@ -779,7 +779,19 @@ class PayrollTest extends TestCase
         $net = round((float) $payslip->gross - (float) $payslip->payg_withheld, 2);
         $this->assertEquals($net, (float) $payslip->deduction);
         $this->assertEquals(0.0, (float) $payslip->net_pay);
-        $this->assertTrue(EmployeeAdvance::firstOrFail()->refresh()->isOutstanding());
+
+        // Processing lands the capped recovery: the deduction pays
+        // back exactly the net-pay cap, the payslip still pays out
+        // zero, and only that slice of the debt is gone.
+        $this->payroll->process($run);
+
+        $payslip->refresh();
+        $advance = EmployeeAdvance::firstOrFail()->refresh();
+        $this->assertEquals($net, (float) $payslip->deduction);
+        $this->assertEquals(0.0, (float) $payslip->net_pay);
+        $this->assertEquals($net, (float) $advance->recovered_amount);
+        $this->assertEquals(round(100000.00 - $net, 2), round($advance->outstandingAmount(), 2));
+        $this->assertTrue($advance->isOutstanding());
     }
 
     public function test_an_explicit_deduction_overrides_or_postpones_the_auto_default(): void
