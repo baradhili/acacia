@@ -857,6 +857,40 @@ class PayrollTest extends TestCase
         $this->assertEquals(2934.50, (float) $resubmitted->net_pay);
     }
 
+    public function test_a_deduction_only_resubmit_keeps_a_stored_gross_override(): void
+    {
+        // A blank gross field on a resubmit must not silently revert
+        // an overridden gross to the salary default — that changes
+        // what the run pays. The override is stored on the payslip so
+        // the resubmit keeps paying the overridden figure.
+        $salary = $this->employee([
+            'payment_basis' => Employee::BASIS_SALARY,
+            'annual_salary' => 78000,
+        ]);
+        EmployeeAdvance::create([
+            'entity_id' => $this->entity->id,
+            'employee_id' => $salary->id,
+            'amount' => 11.50,
+            'description' => 'Personal card spend',
+        ]);
+        $run = $this->payroll->createRun([
+            'frequency' => 'monthly',
+            'period_start' => '2026-09-01',
+            'period_end' => '2026-09-30',
+            'payment_date' => '2026-09-30',
+        ]);
+
+        // Seeded at the 6500 monthly default; override down to 2000.
+        $overridden = $this->payroll->addPayslip($run, $salary, null, 2000.00);
+        $this->assertEquals(2000.00, (float) $overridden->gross);
+
+        $resubmitted = $this->payroll->addPayslip($run, $salary, null, null, 11.50);
+
+        $this->assertEquals(2000.00, (float) $resubmitted->gross);
+        $this->assertEquals(2000.00, (float) $resubmitted->gross_override);
+        $this->assertEquals(11.50, (float) $resubmitted->deduction);
+    }
+
     public function test_an_advance_recorded_after_the_payslip_still_lands_at_processing(): void
     {
         // The payslip was built while nothing was owed; the advance

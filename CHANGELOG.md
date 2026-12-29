@@ -38,14 +38,16 @@ processes. An explicit amount is used exactly as given (0 is the
 deliberate postponement, honoured through processing; more than net
 still refuses), and the add form now offers every active payee,
 labelling the ones on the run — resubmitting one refreshes their
-payslip (hours and notes left blank keep their stored values, so a
-deduction-only resubmit works for hourly payees too), so an explicit
-deduction lands with a single resubmit. The payslips.deduction_auto
-column the processing-time re-derivation keys on ships as a module
-migration; bin/deploy migrates every release before cutover, so the
-column and the code always travel together — the guarded paths
-(`Schema::hasTable` on employee_advances, the controller's degraded
-advance listing) are for module combinations, not migration lag.
+payslip (hours, the gross override and notes left blank keep their
+stored values, so a deduction-only resubmit neither drops the hours
+an hourly payslip was built on nor silently reverts an overridden
+gross to the salary default), so an explicit deduction lands with a
+single resubmit. The payslips.deduction_auto and gross_override
+columns ship as module migrations; bin/deploy migrates every release
+before cutover, so the columns and the code always travel together —
+the guarded paths (`Schema::hasTable` on employee_advances, the
+controller's degraded advance listing) are for module combinations,
+not migration lag.
 
 ### Added — employee advances: a personal spend on the business account, recovered from the next pay run
 

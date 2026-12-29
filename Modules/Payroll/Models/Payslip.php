@@ -21,6 +21,7 @@ class Payslip extends Model
         'employee_id',
         'hours',
         'gross',
+        'gross_override',
         'payg_withheld',
         'super',
         'deduction',
@@ -34,6 +35,7 @@ class Payslip extends Model
     protected $casts = [
         'hours' => 'decimal:2',
         'gross' => 'decimal:2',
+        'gross_override' => 'decimal:2',
         'payg_withheld' => 'decimal:2',
         'super' => 'decimal:2',
         'deduction' => 'decimal:2',

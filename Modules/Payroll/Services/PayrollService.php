@@ -389,11 +389,12 @@ class PayrollService
      * the escape hatch that postpones recovery to a later run) is
      * used exactly as given. It must leave net pay non-negative, or
      * nothing is saved. Resubmitting an existing payslip keeps its
-     * stored hours and notes when the fields are left blank, so a
-     * deduction-only resubmit works for hourly staff too; a blank
-     * gross override reverts to the basis default. The edit serialises
-     * against processing under the run's row lock, so a payslip can
-     * never change between process()'s sums and its journals.
+     * stored hours, gross override and notes when the fields are left
+     * blank, so a deduction-only resubmit neither drops the hours an
+     * hourly payslip was built on nor silently reverts an overridden
+     * gross to the basis default. The edit serialises against
+     * processing under the run's row lock, so a payslip can never
+     * change between process()'s sums and its journals.
      */
     public function addPayslip(PayRun $run, Employee $employee, ?float $hours = null, ?float $grossOverride = null, ?float $deduction = null, ?string $notes = null): Payslip
     {
@@ -406,21 +407,23 @@ class PayrollService
                 throw new \InvalidArgumentException('This pay run is already processed — reverse it to edit.');
             }
 
-            // A resubmit updates the stored payslip; hours and notes
-            // left blank keep their stored values, so the deduction-
-            // only resubmit the screen promises works for hourly staff
-            // too. A blank gross override still reverts to the basis
-            // default — an override is not marked on the row, so it
-            // cannot be told from the default afterwards.
+            // A resubmit updates the stored payslip; hours, the gross
+            // override and notes left blank keep their stored values,
+            // so the deduction-only resubmit the screen promises
+            // neither drops the hours an hourly payslip was built on
+            // nor silently reverts an overridden gross to the basis
+            // default (which would change what the run pays).
             $existing = Payslip::where('pay_run_id', $run->id)
                 ->where('employee_id', $employee->id)
                 ->first();
             if ($existing !== null) {
                 $hours = $hours ?? ($existing->hours !== null ? (float) $existing->hours : null);
+                $grossOverride = $grossOverride ?? ($existing->gross_override !== null ? (float) $existing->gross_override : null);
                 $notes = $notes ?? $existing->notes;
             }
 
             $figures = $this->computePayslip($employee, $run, $hours, $grossOverride);
+            $figures['gross_override'] = $grossOverride;
 
             $deductionAuto = $deduction === null;
             if ($deductionAuto) {
