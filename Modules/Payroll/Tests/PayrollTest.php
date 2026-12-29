@@ -827,6 +827,36 @@ class PayrollTest extends TestCase
         $this->assertEquals(11.50, (float) $automatic->deduction);
     }
 
+    public function test_a_deduction_only_resubmit_keeps_the_stored_hours_and_notes(): void
+    {
+        // The screen promises "resubmit to update" — a resubmit that
+        // carries only the deduction must not drop the hours an
+        // hourly payslip was built on (no hours means no gross to
+        // compute) or the notes already stored.
+        $jane = $this->employee();
+        EmployeeAdvance::create([
+            'entity_id' => $this->entity->id,
+            'employee_id' => $jane->id,
+            'amount' => 11.50,
+            'description' => 'Personal card spend',
+        ]);
+        $run = $this->payroll->createRun([
+            'frequency' => 'fortnightly',
+            'period_start' => '2026-09-01',
+            'period_end' => '2026-09-14',
+            'payment_date' => '2026-09-15',
+        ]);
+
+        $this->payroll->addPayslip($run, $jane, 76, null, null, 'Half the fortnight');
+
+        $resubmitted = $this->payroll->addPayslip($run, $jane, null, null, 11.50);
+
+        $this->assertEquals(76, (float) $resubmitted->hours);
+        $this->assertEquals('Half the fortnight', $resubmitted->notes);
+        $this->assertEquals(11.50, (float) $resubmitted->deduction);
+        $this->assertEquals(2934.50, (float) $resubmitted->net_pay);
+    }
+
     public function test_an_advance_recorded_after_the_payslip_still_lands_at_processing(): void
     {
         // The payslip was built while nothing was owed; the advance

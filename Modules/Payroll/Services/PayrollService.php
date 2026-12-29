@@ -388,9 +388,12 @@ class PayrollService
      * advances, capped at net pay; an explicit amount (0 included —
      * the escape hatch that postpones recovery to a later run) is
      * used exactly as given. It must leave net pay non-negative, or
-     * nothing is saved. The edit serialises against processing under
-     * the run's row lock, so a payslip can never change between
-     * process()'s sums and its journals.
+     * nothing is saved. Resubmitting an existing payslip keeps its
+     * stored hours and notes when the fields are left blank, so a
+     * deduction-only resubmit works for hourly staff too; a blank
+     * gross override reverts to the basis default. The edit serialises
+     * against processing under the run's row lock, so a payslip can
+     * never change between process()'s sums and its journals.
      */
     public function addPayslip(PayRun $run, Employee $employee, ?float $hours = null, ?float $grossOverride = null, ?float $deduction = null, ?string $notes = null): Payslip
     {
@@ -401,6 +404,20 @@ class PayrollService
             $run = PayRun::whereKey($run->id)->lockForUpdate()->firstOrFail();
             if ($run->isProcessed()) {
                 throw new \InvalidArgumentException('This pay run is already processed — reverse it to edit.');
+            }
+
+            // A resubmit updates the stored payslip; hours and notes
+            // left blank keep their stored values, so the deduction-
+            // only resubmit the screen promises works for hourly staff
+            // too. A blank gross override still reverts to the basis
+            // default — an override is not marked on the row, so it
+            // cannot be told from the default afterwards.
+            $existing = Payslip::where('pay_run_id', $run->id)
+                ->where('employee_id', $employee->id)
+                ->first();
+            if ($existing !== null) {
+                $hours = $hours ?? ($existing->hours !== null ? (float) $existing->hours : null);
+                $notes = $notes ?? $existing->notes;
             }
 
             $figures = $this->computePayslip($employee, $run, $hours, $grossOverride);
