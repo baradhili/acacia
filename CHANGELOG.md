@@ -3,7 +3,51 @@
 All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [Unreleased] — 2026-12-29
+
+### Fixed — dependencies: upstream security advisories cleared
+
+`composer audit` advisories published 26 Dec against five transitive
+dependencies (egulias/email-validator SMTP injection + quadratic
+CPU, masterminds/html5 quadratic parsing/serialization and
+tokenizer defects, league/commonmark DoS and memory exhaustion,
+nesbot/carbon quadratic CPU, nette/utils quadratic webalize) pushed
+larascan above its high-severity fail line and red CI. All five
+update to patched releases within the existing constraints
+(email-validator 4.0.7, commonmark 2.12.0, html5 2.15.1, carbon
+3.17.0, nette/utils 4.1.7) — no constraint changes, no baseline
+entries; `composer audit` is clean and the scan back to its
+pre-existing sub-threshold findings.
+
 ## [Unreleased] — 2026-12-28
+
+### Changed — pay runs: advance recoveries land automatically, and seeded payslips are editable
+
+Recording an employee advance from the bank feed and then building
+the pay run still needed two manual steps the run screen could not
+express: the deduction field existed only on the add-payslip form,
+and that form hid everyone already on the run — so a seeded payslip
+(Bret's quarterly PSI run, say) could not gain a deduction without
+the remove/re-add dance. A payslip's unspecified deduction now
+defaults to whatever the employee still owes on their advances,
+capped at net pay (the remainder waits for the next run) — the
+recorded debt flows onto the run's payslips with no intervention,
+and the auto ones are re-derived under processing's locks, so an
+advance recorded after a payslip was built still lands when the run
+processes. An explicit amount is used exactly as given (0 is the
+deliberate postponement, honoured through processing; more than net
+still refuses), and the add form now offers every active payee,
+labelling the ones on the run — resubmitting one refreshes their
+payslip (hours, the gross override and notes left blank keep their
+stored values, so a deduction-only resubmit neither drops the hours
+an hourly payslip was built on nor silently reverts an overridden
+gross to the salary default), so an explicit deduction lands with a
+single resubmit. The payslips.deduction_auto and gross_override
+columns ship as module migrations; bin/deploy migrates every release
+before cutover, so the columns and the code always travel together —
+the guarded paths (`Schema::hasTable` on employee_advances, the
+controller's degraded advance listing) are for module combinations,
+not migration lag.
 
 ### Added — employee advances: a personal spend on the business account, recovered from the next pay run
 

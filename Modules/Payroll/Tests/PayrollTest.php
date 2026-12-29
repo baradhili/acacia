@@ -718,6 +718,246 @@ class PayrollTest extends TestCase
         $this->assertFalse($run->refresh()->isProcessed());
     }
 
+    public function test_outstanding_advances_flow_onto_the_payslip_automatically(): void
+    {
+        // No manual intervention: the advance recorded from the bank
+        // feed lands on the run's seeded payslip as its deduction,
+        // capped at net pay, and processing recovers it.
+        $salary = $this->employee([
+            'payment_basis' => Employee::BASIS_SALARY,
+            'annual_salary' => 80000,
+        ]);
+        EmployeeAdvance::create([
+            'entity_id' => $this->entity->id,
+            'employee_id' => $salary->id,
+            'amount' => 11.50,
+            'description' => 'Personal card spend',
+        ]);
+
+        $run = $this->payroll->createRun([
+            'frequency' => 'fortnightly',
+            'period_start' => '2026-09-01',
+            'period_end' => '2026-09-14',
+            'payment_date' => '2026-09-15',
+        ]);
+
+        $payslip = $run->payslips()->where('employee_id', $salary->id)->firstOrFail();
+        $this->assertEquals(11.50, (float) $payslip->deduction);
+        $this->assertEquals(
+            round((float) $payslip->gross - (float) $payslip->payg_withheld - 11.50, 2),
+            (float) $payslip->net_pay
+        );
+
+        $this->payroll->process($run);
+
+        $this->assertFalse(EmployeeAdvance::firstOrFail()->refresh()->isOutstanding());
+    }
+
+    public function test_an_auto_deduction_caps_at_net_pay(): void
+    {
+        // A debt larger than the run's net recovers what fits; the
+        // rest waits for the next run — never a negative payout.
+        $salary = $this->employee([
+            'payment_basis' => Employee::BASIS_SALARY,
+            'annual_salary' => 80000,
+        ]);
+        EmployeeAdvance::create([
+            'entity_id' => $this->entity->id,
+            'employee_id' => $salary->id,
+            'amount' => 100000.00,
+            'description' => 'Far too much',
+        ]);
+
+        $run = $this->payroll->createRun([
+            'frequency' => 'fortnightly',
+            'period_start' => '2026-09-01',
+            'period_end' => '2026-09-14',
+            'payment_date' => '2026-09-15',
+        ]);
+
+        $payslip = $run->payslips()->where('employee_id', $salary->id)->firstOrFail();
+        $net = round((float) $payslip->gross - (float) $payslip->payg_withheld, 2);
+        $this->assertEquals($net, (float) $payslip->deduction);
+        $this->assertEquals(0.0, (float) $payslip->net_pay);
+
+        // Processing lands the capped recovery: the deduction pays
+        // back exactly the net-pay cap, the payslip still pays out
+        // zero, and only that slice of the debt is gone.
+        $this->payroll->process($run);
+
+        $payslip->refresh();
+        $advance = EmployeeAdvance::firstOrFail()->refresh();
+        $this->assertEquals($net, (float) $payslip->deduction);
+        $this->assertEquals(0.0, (float) $payslip->net_pay);
+        $this->assertEquals($net, (float) $advance->recovered_amount);
+        $this->assertEquals(round(100000.00 - $net, 2), round($advance->outstandingAmount(), 2));
+        $this->assertTrue($advance->isOutstanding());
+    }
+
+    public function test_an_explicit_deduction_overrides_or_postpones_the_auto_default(): void
+    {
+        // 0 is the deliberate postponement (the debt waits); any other
+        // amount is used exactly as given, never silently adjusted.
+        $jane = $this->employee();
+        EmployeeAdvance::create([
+            'entity_id' => $this->entity->id,
+            'employee_id' => $jane->id,
+            'amount' => 11.50,
+            'description' => 'Personal card spend',
+        ]);
+
+        $run = $this->payroll->createRun([
+            'frequency' => 'fortnightly',
+            'period_start' => '2026-09-01',
+            'period_end' => '2026-09-14',
+            'payment_date' => '2026-09-15',
+        ]);
+
+        // Jane is hourly without hours — add her payslip explicitly.
+        $postponed = $this->payroll->addPayslip($run, $jane, 76, null, 0.0);
+        $this->assertEquals(0.0, (float) $postponed->deduction);
+        $this->assertEquals(2946.0, (float) $postponed->net_pay);
+
+        $partial = $this->payroll->addPayslip($run, $jane, 76, null, 5.00);
+        $this->assertEquals(5.00, (float) $partial->deduction);
+        $this->assertEquals(2941.0, (float) $partial->net_pay);
+
+        // Unspecified takes the outstanding debt.
+        $automatic = $this->payroll->addPayslip($run, $jane, 76);
+        $this->assertEquals(11.50, (float) $automatic->deduction);
+    }
+
+    public function test_a_deduction_only_resubmit_keeps_the_stored_hours_and_notes(): void
+    {
+        // The screen promises "resubmit to update" — a resubmit that
+        // carries only the deduction must not drop the hours an
+        // hourly payslip was built on (no hours means no gross to
+        // compute) or the notes already stored.
+        $jane = $this->employee();
+        EmployeeAdvance::create([
+            'entity_id' => $this->entity->id,
+            'employee_id' => $jane->id,
+            'amount' => 11.50,
+            'description' => 'Personal card spend',
+        ]);
+        $run = $this->payroll->createRun([
+            'frequency' => 'fortnightly',
+            'period_start' => '2026-09-01',
+            'period_end' => '2026-09-14',
+            'payment_date' => '2026-09-15',
+        ]);
+
+        $this->payroll->addPayslip($run, $jane, 76, null, 5.00, 'Half the fortnight');
+
+        $resubmitted = $this->payroll->addPayslip($run, $jane, null, null, 11.50);
+
+        $this->assertEquals(76, (float) $resubmitted->hours);
+        $this->assertEquals('Half the fortnight', $resubmitted->notes);
+        $this->assertEquals(11.50, (float) $resubmitted->deduction);
+        $this->assertEquals(2934.50, (float) $resubmitted->net_pay);
+    }
+
+    public function test_a_deduction_only_resubmit_keeps_a_stored_gross_override(): void
+    {
+        // A blank gross field on a resubmit must not silently revert
+        // an overridden gross to the salary default — that changes
+        // what the run pays. The override is stored on the payslip so
+        // the resubmit keeps paying the overridden figure.
+        $salary = $this->employee([
+            'payment_basis' => Employee::BASIS_SALARY,
+            'annual_salary' => 78000,
+        ]);
+        EmployeeAdvance::create([
+            'entity_id' => $this->entity->id,
+            'employee_id' => $salary->id,
+            'amount' => 11.50,
+            'description' => 'Personal card spend',
+        ]);
+        $run = $this->payroll->createRun([
+            'frequency' => 'monthly',
+            'period_start' => '2026-09-01',
+            'period_end' => '2026-09-30',
+            'payment_date' => '2026-09-30',
+        ]);
+
+        // Seeded at the 6500 monthly default; override down to 2000.
+        $overridden = $this->payroll->addPayslip($run, $salary, null, 2000.00);
+        $this->assertEquals(2000.00, (float) $overridden->gross);
+
+        $resubmitted = $this->payroll->addPayslip($run, $salary, null, null, 11.50);
+
+        $this->assertEquals(2000.00, (float) $resubmitted->gross);
+        $this->assertEquals(2000.00, (float) $resubmitted->gross_override);
+        $this->assertEquals(11.50, (float) $resubmitted->deduction);
+    }
+
+    public function test_an_advance_recorded_after_the_payslip_still_lands_at_processing(): void
+    {
+        // The payslip was built while nothing was owed; the advance
+        // was recorded from the bank feed afterwards. Processing
+        // re-derives the auto deduction under its locks, so the debt
+        // flows onto the run without anyone resubmitting the payslip.
+        $salary = $this->employee([
+            'payment_basis' => Employee::BASIS_SALARY,
+            'annual_salary' => 80000,
+        ]);
+        $run = $this->payroll->createRun([
+            'frequency' => 'fortnightly',
+            'period_start' => '2026-09-01',
+            'period_end' => '2026-09-14',
+            'payment_date' => '2026-09-15',
+        ]);
+
+        $payslip = $run->payslips()->where('employee_id', $salary->id)->firstOrFail();
+        $this->assertEquals(0.0, (float) $payslip->deduction);
+        $this->assertTrue((bool) $payslip->deduction_auto);
+
+        EmployeeAdvance::create([
+            'entity_id' => $this->entity->id,
+            'employee_id' => $salary->id,
+            'amount' => 11.50,
+            'description' => 'Personal card spend',
+        ]);
+
+        $this->payroll->process($run);
+
+        $payslip = $payslip->refresh();
+        $this->assertEquals(11.50, (float) $payslip->deduction);
+        $this->assertEquals(
+            round((float) $payslip->gross - (float) $payslip->payg_withheld - 11.50, 2),
+            (float) $payslip->net_pay
+        );
+        $this->assertFalse(EmployeeAdvance::firstOrFail()->refresh()->isOutstanding());
+    }
+
+    public function test_an_explicit_zero_deduction_postpones_even_at_processing(): void
+    {
+        // 0 is the deliberate postponement: it is never adjusted by
+        // the processing-time revalidation, so the debt waits for a
+        // later run even though it is outstanding when this one
+        // processes.
+        $jane = $this->employee();
+        $run = $this->payroll->createRun([
+            'frequency' => 'fortnightly',
+            'period_start' => '2026-09-01',
+            'period_end' => '2026-09-14',
+            'payment_date' => '2026-09-15',
+        ]);
+        $payslip = $this->payroll->addPayslip($run, $jane, 76, null, 0.0);
+
+        EmployeeAdvance::create([
+            'entity_id' => $this->entity->id,
+            'employee_id' => $jane->id,
+            'amount' => 11.50,
+            'description' => 'Personal card spend',
+        ]);
+
+        $this->payroll->process($run);
+
+        $this->assertEquals(0.0, (float) $payslip->refresh()->deduction);
+        $this->assertTrue(EmployeeAdvance::firstOrFail()->refresh()->isOutstanding());
+    }
+
     public function test_reversing_a_run_restores_the_balances(): void
     {
         $jane = $this->employee();

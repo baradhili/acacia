@@ -60,8 +60,11 @@ class PayrollController extends Controller
     {
         $run->load('payslips.employee');
 
+        // Everyone active, not just those missing from the run:
+        // addPayslip is updateOrCreate, so re-submitting an on-run
+        // employee (labelled below) refreshes their payslip — the
+        // path for adding a deduction to a seeded payslip.
         $employees = Employee::where('status', Employee::STATUS_ACTIVE)
-            ->whereNotIn('id', $run->payslips->pluck('employee_id'))
             ->orderBy('name')
             ->get();
 

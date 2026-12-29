@@ -73,9 +73,11 @@ return [
     'runs' => [
         'deduction' => 'Deduction',
         'deduction_label' => 'Deduction (advance recovery)',
-        'deduction_placeholder' => 'post-tax, out of net pay',
-        'outstanding_advances' => 'Outstanding advances: :list. A deduction on the payslip recovers them.',
+        'deduction_placeholder' => 'blank recovers what they owe; 0 postpones',
+        'outstanding_advances' => 'Outstanding advances: :list. Payslips created now pick them up automatically (an older payslip picks up a newly recorded advance at processing); enter 0 to postpone, or resubmit the payslip to change the amount.',
         'advance_summary' => ':name owes :amount',
+        'on_run_option' => 'on this run, resubmit to update',
+        'no_staff' => 'No active staff members exist yet — add payees first.',
         'error_deduction_net' => 'The deduction exceeds net pay — a payslip cannot pay out negative net.',
         'error_foreign_payslip' => 'That payslip belongs to a different pay run.',
         'error_stale_cycle' => 'This pay run was reprocessed since you loaded it — review the current run and reverse again.',

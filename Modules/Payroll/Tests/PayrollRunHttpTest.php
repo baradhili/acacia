@@ -227,6 +227,45 @@ class PayrollRunHttpTest extends TestCase
         $this->assertNotNull($payslip->fresh());
     }
 
+    public function test_an_on_run_employee_can_be_resubmitted_to_update_their_payslip(): void
+    {
+        // The add form offers everyone, not just those missing from
+        // the run: resubmitting an on-run payee refreshes their
+        // payslip — the path for a deduction landing after the run
+        // was created (recorded from the bank feed, say) without the
+        // remove/re-add dance.
+        $run = $this->draftRunWithPayslip();
+        $payslip = $run->payslips()->first();
+        $jane = $payslip->employee;
+
+        $this->actingAs($this->admin())
+            ->get("/payroll/runs/{$run->id}")
+            ->assertOk()
+            ->assertSee(__('payroll.runs.on_run_option'), false);
+
+        EmployeeAdvance::create([
+            'entity_id' => $this->entity->id,
+            'employee_id' => $jane->id,
+            'amount' => 11.50,
+            'description' => 'Personal card spend',
+        ]);
+
+        // Resubmit without a deduction: the auto default takes the
+        // freshly recorded debt.
+        $this->actingAs($this->admin())
+            ->post("/payroll/runs/{$run->id}/payslips", [
+                'employee_id' => $jane->id,
+                'hours' => 76,
+            ])
+            ->assertRedirect()
+            ->assertSessionHas('success');
+
+        $payslip = $payslip->refresh();
+        $this->assertEquals(11.50, (float) $payslip->deduction);
+        $this->assertEquals(2934.50, (float) $payslip->net_pay);
+        $this->assertSame(1, $run->payslips()->count());
+    }
+
     public function test_payslips_leave_draft_runs_only(): void
     {
         $run = $this->draftRunWithPayslip();
