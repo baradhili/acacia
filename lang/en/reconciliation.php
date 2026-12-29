@@ -67,6 +67,7 @@ return [
         'format_changed' => '. Note: your last import was :was, this one is :is — already-imported rows were skipped either way.',
         'error_unreadable' => 'Cannot open file',
         'error_unrecognised' => 'Unrecognised statement format — export a statement from Wise (CSV, MT940 or camt.053 XML) and try again.',
+        'duplicate_card' => ':source_id: skipped (duplicate of line :id — the same card movement restated in another Wise format)',
     ],
 
     'match' => [

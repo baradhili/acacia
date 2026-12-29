@@ -5,13 +5,14 @@ namespace Modules\Reconciliation\Providers;
 use App\Observers\AuditObserver;
 use App\Support\Nav;
 use Illuminate\Support\ServiceProvider;
+use Modules\Reconciliation\Console\Commands\PruneImportDuplicates;
 use Modules\Reconciliation\Models\BankTransaction;
 
 /**
  * The Reconciliation module's boot: routes, views, its counterparty
  * rules migration, the bank-transaction audit observer (moved from
- * AppServiceProvider with the model), and its shell contribution —
- * the Banking section in the sidebar.
+ * AppServiceProvider with the model), its console commands, and its
+ * shell contribution — the Banking section in the sidebar.
  */
 class ReconciliationServiceProvider extends ServiceProvider
 {
@@ -21,6 +22,10 @@ class ReconciliationServiceProvider extends ServiceProvider
             __DIR__.'/../config/config.php',
             'reconciliation'
         );
+
+        $this->commands([
+            PruneImportDuplicates::class,
+        ]);
     }
 
     public function boot(): void
