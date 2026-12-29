@@ -3,6 +3,22 @@
 All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [Unreleased] — 2026-12-29
+
+### Fixed — dependencies: upstream security advisories cleared
+
+`composer audit` advisories published 26 Dec against five transitive
+dependencies (egulias/email-validator SMTP injection + quadratic
+CPU, masterminds/html5 quadratic parsing/serialization and
+tokenizer defects, league/commonmark DoS and memory exhaustion,
+nesbot/carbon quadratic CPU, nette/utils quadratic webalize) pushed
+larascan above its high-severity fail line and red CI. All five
+update to patched releases within the existing constraints
+(email-validator 4.0.7, commonmark 2.12.0, html5 2.15.1, carbon
+3.17.0, nette/utils 4.1.7) — no constraint changes, no baseline
+entries; `composer audit` is clean and the scan back to its
+pre-existing sub-threshold findings.
+
 ## [Unreleased] — 2026-12-28
 
 ### Changed — pay runs: advance recoveries land automatically, and seeded payslips are editable
