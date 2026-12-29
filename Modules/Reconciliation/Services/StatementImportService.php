@@ -19,7 +19,9 @@ use Modules\Reconciliation\Services\StatementParsers\Mt940StatementParser;
  * them, so importing the same period in a second format skips as
  * duplicates instead of duplicating; card ids are canonicalised —
  * CARD_TRANSACTION-<n> becomes CARD-<n>, the id Wise's camt.053/MT940
- * statements already use — so cards dedupe across formats too), debits
+ * statements already use — and card lines that Wise restated with a
+ * re-prefixed id and different prose still dedupe on the movement
+ * itself, via BankTransaction::findCardDuplicate), debits
  * store negative, and rows without a usable date or with a zero
  * amount are skipped as noise.
  *
@@ -127,12 +129,20 @@ class StatementImportService
         return DB::transaction(function () use ($rows, $format, $statement) {
             $this->storeStatement($statement, $format);
 
+            // Card lines restated across Wise formats carry a fresh id
+            // and fresh prose (see BankTransaction::findCardDuplicate);
+            // only rows predating this import are eligible matches, so
+            // a file holding two genuine same-day same-amount spends
+            // imports both.
+            $watermark = (int) BankTransaction::query()->max('id');
+
             $imported = 0;
             $skipped = 0;
             $errors = [];
 
             foreach ($rows as $row) {
                 $sourceId = BankTransaction::canonicalSourceId((string) ($row['source_id'] ?? ''));
+                $currency = $row['currency'] ?? 'AUD';
 
                 if ($row['transaction_date'] === null) {
                     $skipped++;
@@ -158,13 +168,32 @@ class StatementImportService
                     continue;
                 }
 
+                $duplicate = BankTransaction::findCardDuplicate(
+                    $sourceId,
+                    BankTransaction::SOURCE_WISE,
+                    $row['transaction_date'],
+                    (float) $row['amount'],
+                    $currency,
+                    $row['type'],
+                    $watermark,
+                );
+                if ($duplicate !== null) {
+                    $skipped++;
+                    $errors[] = __('reconciliation.import.duplicate_card', [
+                        'source_id' => $sourceId,
+                        'id' => $duplicate->id,
+                    ]);
+
+                    continue;
+                }
+
                 BankTransaction::create([
                     'source' => BankTransaction::SOURCE_WISE,
                     'source_id' => $sourceId,
                     'reference' => $row['reference'],
                     'description' => $row['description'],
                     'amount' => $row['amount'],
-                    'currency' => $row['currency'] ?? 'AUD',
+                    'currency' => $currency,
                     'type' => $row['type'],
                     'transaction_date' => $row['transaction_date'],
                     'created_at_source' => $row['created_at_source'] ?? null,

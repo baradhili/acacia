@@ -132,9 +132,9 @@ class ReconciliationService
 
         $normalized = array_keys($map);
         if (in_array('direction', $normalized) && in_array('source amount (after fees)', $normalized)) {
-            $importRow = fn (array $row) => $this->importHistoryRow($row, $get);
+            $importRow = fn (array $row, int $watermark) => $this->importHistoryRow($row, $get, $watermark);
         } elseif (in_array('transferwise id', $normalized)) {
-            $importRow = fn (array $row) => $this->importStatementRow($row, $get);
+            $importRow = fn (array $row, int $watermark) => $this->importStatementRow($row, $get, $watermark);
         } else {
             fclose($handle);
 
@@ -145,13 +145,19 @@ class ReconciliationService
         $skipped = 0;
         $errors = [];
 
+        // High-water mark for the card restatement guard (see
+        // BankTransaction::findCardDuplicate): only rows predating
+        // this import may be matched, so a CSV holding two genuine
+        // same-day same-amount spends imports both.
+        $watermark = (int) BankTransaction::query()->max('id');
+
         while (($row = fgetcsv($handle)) !== false) {
             if (empty(array_filter($row))) {
                 continue;
             }
 
             try {
-                [$transaction, $created] = $importRow($row);
+                [$transaction, $created] = $importRow($row, $watermark);
                 $created ? $imported++ : $skipped++;
             } catch (\InvalidArgumentException $e) {
                 $skipped++;
@@ -179,7 +185,7 @@ class ReconciliationService
      *
      * @return array{0: BankTransaction, 1: bool} the transaction and whether it was created
      */
-    private function importHistoryRow(array $row, callable $get): array
+    private function importHistoryRow(array $row, callable $get, int $watermark): array
     {
         $sourceId = $get($row, 'ID');
         $status = strtoupper($get($row, 'Status') ?? '');
@@ -215,6 +221,30 @@ class ReconciliationService
             ? ($get($row, 'Target currency') ?? 'AUD')
             : ($get($row, 'Source currency') ?? 'AUD');
 
+        $transactionDate = $this->csvTimestamp($get($row, 'Finished on', 'Created on'));
+        $type = $direction === 'IN' ? BankTransaction::TYPE_CREDIT : BankTransaction::TYPE_DEBIT;
+
+        // A card spend restated by a statement import (or vice versa)
+        // carries a re-prefixed id and different prose — the movement
+        // itself is the only identity left (see findCardDuplicate).
+        if ($isCard && $transactionDate !== null) {
+            $duplicate = BankTransaction::findCardDuplicate(
+                $sourceId,
+                BankTransaction::SOURCE_WISE,
+                $transactionDate,
+                $direction === 'IN' ? abs($amount) : -abs($amount),
+                $currency,
+                $type,
+                $watermark,
+            );
+            if ($duplicate !== null) {
+                throw new \InvalidArgumentException(__('reconciliation.import.duplicate_card', [
+                    'source_id' => $sourceId,
+                    'id' => $duplicate->id,
+                ]));
+            }
+        }
+
         $reference = $get($row, 'Reference');
         if ($reference !== null && strcasecmp($reference, 'NOTPROVIDED') === 0) {
             $reference = null;
@@ -235,8 +265,8 @@ class ReconciliationService
                 'description' => $description,
                 'amount' => abs($amount),
                 'currency' => $currency,
-                'type' => BankTransaction::TYPE_CREDIT,
-                'transaction_date' => $this->csvTimestamp($get($row, 'Finished on', 'Created on')),
+                'type' => $type,
+                'transaction_date' => $transactionDate,
                 'created_at_source' => $this->csvTimestamp($get($row, 'Created on')),
                 'merchant_name' => $sourceName,
                 'payer_name' => $sourceName,
@@ -256,8 +286,8 @@ class ReconciliationService
             'description' => $description,
             'amount' => -abs($amount),
             'currency' => $currency,
-            'type' => BankTransaction::TYPE_DEBIT,
-            'transaction_date' => $this->csvTimestamp($get($row, 'Finished on', 'Created on')),
+            'type' => $type,
+            'transaction_date' => $transactionDate,
             'created_at_source' => $this->csvTimestamp($get($row, 'Created on')),
             'merchant_name' => $targetName,
             'payer_name' => null,
@@ -273,7 +303,7 @@ class ReconciliationService
      *
      * @return array{0: BankTransaction, 1: bool} the transaction and whether it was created
      */
-    private function importStatementRow(array $row, callable $get): array
+    private function importStatementRow(array $row, callable $get, int $watermark): array
     {
         $sourceId = $get($row, 'TransferWise ID');
         $sourceId = $sourceId !== null ? BankTransaction::canonicalSourceId($sourceId) : null;
@@ -319,6 +349,27 @@ class ReconciliationService
             ->first();
         if ($existing) {
             return [$existing, false];
+        }
+
+        // The card restatement guard (see findCardDuplicate) — the same
+        // movement an overlapping statement import already brought in
+        // under a re-prefixed id.
+        if ($sourceId !== null && $transactionDate !== null) {
+            $duplicate = BankTransaction::findCardDuplicate(
+                trim((string) $sourceId),
+                BankTransaction::SOURCE_WISE,
+                $transactionDate,
+                (float) $amount,
+                $currency,
+                $type,
+                $watermark,
+            );
+            if ($duplicate !== null) {
+                throw new \InvalidArgumentException(__('reconciliation.import.duplicate_card', [
+                    'source_id' => trim((string) $sourceId),
+                    'id' => $duplicate->id,
+                ]));
+            }
         }
 
         return [BankTransaction::create([

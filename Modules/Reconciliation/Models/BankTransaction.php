@@ -3,6 +3,7 @@
 namespace Modules\Reconciliation\Models;
 
 use App\Models\Client;
+use Carbon\Carbon;
 use Database\Factories\BankTransactionFactory;
 use Illuminate\Database\Eloquent\Factories\HasFactory;
 use Illuminate\Database\Eloquent\Model;
@@ -87,6 +88,46 @@ class BankTransaction extends Model
     public static function canonicalSourceId(string $sourceId): string
     {
         return preg_replace('/^CARD_TRANSACTION-/', 'CARD-', $sourceId);
+    }
+
+    /**
+     * The id-level canonicalisation above is not enough for card lines:
+     * Wise re-spells the same movement between its own formats — the
+     * CSV's CARD_TRANSACTION-269206592 is the camt.053's CARD-4269206592
+     * (digits re-prefixed) with wholly different prose ("Card payment
+     * to X — Travel" vs "Card transaction of … issued by X PERTH"), so
+     * the (source, source_id) identity can never bridge them. For card
+     * lines — where both ids at least stay in the CARD- family — the
+     * fallback identity is the movement itself: same source, calendar
+     * day, amount, currency and type.
+     *
+     * Eligibility stops at $maxId (the high-water mark the importer
+     * captures before its first insert), so two genuine same-day
+     * same-amount spends inside ONE file both import; the rare true
+     * collision an overlapping later import then folds away surfaces
+     * through the statement cash check. Null for anything that is not
+     * a card line — transfers keep their id-exact identity only.
+     */
+    public static function findCardDuplicate(string $sourceId, string $source, Carbon $date, float $amount, string $currency, string $type, int $maxId): ?self
+    {
+        if (! str_starts_with($sourceId, 'CARD-')) {
+            return null;
+        }
+
+        return static::query()
+            ->where('source', $source)
+            ->where('source_id', 'like', 'CARD-%')
+            ->where('currency', $currency)
+            ->where('type', $type)
+            ->where('amount', $amount)
+            // whereDate, not an exact string: the importers keep the
+            // source timestamp (CSV "Finished on" 03:28:45, camt
+            // BookgDt times), so the stored column carries a time the
+            // plain date string would never equal.
+            ->whereDate('transaction_date', $date->toDateString())
+            ->where('id', '<=', $maxId)
+            ->orderBy('id')
+            ->first();
     }
 
     /**

@@ -5,6 +5,30 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased] — 2026-12-29
 
+### Fixed — statement import: card lines restated across Wise formats dedupe on the movement
+
+Importing an overlapping statement period after an earlier import in
+a different Wise format re-created every card spend as a fresh
+pending line (Dec 2026: eleven phantom lines on prod). Wise does not
+just rename the id prefix between its exports — it re-prefixes the
+digits (the CSV's CARD_TRANSACTION-269206592 is the camt.053's
+CARD-4269206592) and rewrites the prose entirely ("Card payment to X
+— Travel" vs "Card transaction of 14.98 AUD issued by X PERTH"), so
+the (source, source_id) dedupe — and any description-based key — can
+never bridge them. For card lines, where both ids at least stay in
+the CARD- family, the fallback identity is now the movement itself:
+same source, calendar day, amount, currency and type. The guard only
+matches rows that predate the import, so one file holding two
+genuine identical spends still imports both (the statement cash
+check surfaces the rare true collision a later overlapping import
+folds away); transfers keep their id-exact identity only. The import
+report names each merged pair. A new command,
+`reconciliation:prune-import-duplicates`, cleans up restatements the
+pre-guard imports left behind: dry-run by default, `--force` deletes
+the pending restatement while keeping the older line whatever its
+status — pending lines with no older twin, and lines matched or
+ignored since the import, are never touched.
+
 ### Fixed — dependencies: upstream security advisories cleared
 
 `composer audit` advisories published 26 Dec against five transitive

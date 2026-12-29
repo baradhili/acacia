@@ -444,6 +444,87 @@ class StatementImportFormatsTest extends TestCase
         }
     }
 
+    public function test_card_spends_restated_with_a_new_id_and_prose_still_dedupe(): void
+    {
+        // Wise does not just rename the id prefix between formats — it
+        // re-prefixes the digits (CSV CARD_TRANSACTION-269206592 is
+        // camt.053 CARD-4269206592) and rewrites the prose ("Card
+        // payment to RSEA Safety — Travel" vs "Card transaction of
+        // 14.98 AUD issued by RSEA Safety …"). The (source, source_id)
+        // identity can never bridge that; the movement itself — same
+        // day, amount, currency and type — is the fallback identity
+        // (Dec 2026: eleven phantom pending lines on prod before it).
+        $csv = "ID,Status,Direction,\"Source amount (after fees)\",\"Source currency\",\"Target name\",\"Finished on\"\n"
+            ."CARD_TRANSACTION-269206592,COMPLETED,OUT,14.98,AUD,\"RSEA Safety\",2026-09-01 03:28:45\n";
+        $camt = '<?xml version="1.0" encoding="UTF-8"?>
+<Document xmlns="urn:iso:std:iso:20022:tech:xsd:camt.053.001.10">
+    <BkToCstmrStmt>
+        <Stmt><Id>TEST-CARD-RESTATED</Id>
+            <Ntry><Amt Ccy="AUD">14.98</Amt><CdtDbtInd>DBIT</CdtDbtInd><Sts><Cd>BOOK</Cd></Sts><BookgDt><Dt>2026-09-01</Dt></BookgDt><BkTxCd><Prtry><Cd>CARD-4269206592</Cd></Prtry></BkTxCd><AddtlNtryInf>Card transaction of 14.98 AUD issued by Rsea Safety-Cannington BECKENHAM</AddtlNtryInf></Ntry>
+        </Stmt>
+    </BkToCstmrStmt>
+</Document>';
+
+        $csvTemp = tempnam(sys_get_temp_dir(), 'csv_').'.csv';
+        $camtTemp = tempnam(sys_get_temp_dir(), 'camt_').'.xml';
+        file_put_contents($csvTemp, $csv);
+        file_put_contents($camtTemp, $camt);
+
+        try {
+            // CSV first: the 9-digit spelling lands, the camt's
+            // re-prefixed restatement skips against it.
+            $this->service->import($csvTemp);
+            $second = $this->service->import($camtTemp);
+
+            $this->assertEquals(0, $second['imported']);
+            $this->assertEquals(1, $second['skipped']);
+            $this->assertStringContainsString('duplicate of line', implode(' ', $second['errors']));
+            $this->assertEquals(1, BankTransaction::count());
+            $this->assertEquals('CARD-269206592', BankTransaction::query()->first()->source_id);
+
+            // And the reverse: the camt spelling lands, the CSV's
+            // restatement skips against it.
+            BankTransaction::query()->delete();
+            $this->service->import($camtTemp);
+            $reverse = $this->service->import($csvTemp);
+
+            $this->assertEquals(0, $reverse['imported']);
+            $this->assertEquals(1, BankTransaction::count());
+            $this->assertEquals('CARD-4269206592', BankTransaction::query()->first()->source_id);
+        } finally {
+            unlink($csvTemp);
+            unlink($camtTemp);
+        }
+    }
+
+    public function test_two_genuine_same_day_same_amount_card_spends_in_one_statement_both_import(): void
+    {
+        // The restatement guard only matches rows that predate the
+        // import (the high-water mark), so one file holding two real
+        // identical spends — same day, same amount, distinct card ids —
+        // imports both; only a later overlapping import folds away.
+        $camt = '<?xml version="1.0" encoding="UTF-8"?>
+<Document xmlns="urn:iso:std:iso:20022:tech:xsd:camt.053.001.10">
+    <BkToCstmrStmt>
+        <Stmt><Id>TEST-CARD-TWIN</Id>
+            <Ntry><Amt Ccy="AUD">8.08</Amt><CdtDbtInd>DBIT</CdtDbtInd><Sts><Cd>BOOK</Cd></Sts><BookgDt><Dt>2026-09-14</Dt></BookgDt><BkTxCd><Prtry><Cd>CARD-4328964046</Cd></Prtry></BkTxCd></Ntry>
+            <Ntry><Amt Ccy="AUD">8.08</Amt><CdtDbtInd>DBIT</CdtDbtInd><Sts><Cd>BOOK</Cd></Sts><BookgDt><Dt>2026-09-14</Dt></BookgDt><BkTxCd><Prtry><Cd>CARD-4328964047</Cd></Prtry></BkTxCd></Ntry>
+        </Stmt>
+    </BkToCstmrStmt>
+</Document>';
+        $temp = tempnam(sys_get_temp_dir(), 'camt_').'.xml';
+        file_put_contents($temp, $camt);
+
+        try {
+            $result = $this->service->import($temp);
+
+            $this->assertEquals(2, $result['imported']);
+            $this->assertEquals(2, BankTransaction::count());
+        } finally {
+            unlink($temp);
+        }
+    }
+
     public function test_last_import_reflects_the_most_recent_format(): void
     {
         $this->assertNull($this->service->lastImport());
