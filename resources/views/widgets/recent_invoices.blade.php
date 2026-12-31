@@ -30,6 +30,11 @@
                                     </svg>
                                     <span class="sr-only">{{ __('widgets.recent_invoices.paid') }}</span>
                                 </span>
+                            @elseif ($invoice['status'] === \App\Models\Invoice::STATUS_CANCELLED)
+                                <a href="{{ route('invoices.show', $invoice['id']) }}" class="line-through text-neutral-400 hover:text-neutral-500 font-medium">
+                                    {{ $invoice['invoice_number'] }}
+                                </a>
+
                             @else
                                 <a href="{{ route('invoices.show', $invoice['id']) }}" class="text-blue-600 hover:text-blue-800">
                                     {{ $invoice['invoice_number'] }}
